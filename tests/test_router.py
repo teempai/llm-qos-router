@@ -515,6 +515,165 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r3.status_code, 200)
                 self.assertEqual(seen_hosts, ["api.example.com"])
 
+    async def test_secondary_audit_regressions_probe_cancel_reload_queue_evict_lane_keys_non_ascii(self) -> None:
+        """Regressions for W1-1..W1-6: probe cancel leak, reload thread safety, priority queue eviction, lane keys, non-ASCII bearer."""
+        # 1. W1-1: Half-open probe cancelled while queued MUST clear half_open_probe_inflight
+        cfg1 = _make_config(max_concurrency=1, p0_reserved_slots=0, background_max_concurrency=1)
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def mock_hold(req: httpx.Request) -> httpx.Response:
+            tag = json.loads(req.content.decode())["messages"][0]["content"]
+            if tag == "hold":
+                holder_started.set()
+                await release_holder.wait()
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": tag}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_hold)) as up:
+            router = qr.InferenceQoSRouter(cfg1, api_key="tok", admin_api_key="adm", http_client=up)
+            app = qr.create_app(router)
+            auth = {"Authorization": "Bearer tok"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                t_hold = asyncio.create_task(
+                    client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers=auth,
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hold"}]},
+                    )
+                )
+                await asyncio.wait_for(holder_started.wait(), timeout=2.0)
+
+                # Force breaker into half_open state while slot is occupied, enqueue probe, then cancel probe!
+                sched = router.schedulers["primary"]
+                sched.breaker.consecutive_failures = 2
+                sched.breaker.open_until_mono = 1.0  # in the past -> half_open
+                t_probe = asyncio.create_task(
+                    client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers=auth,
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "probe"}]},
+                    )
+                )
+                await asyncio.sleep(0.05)
+                self.assertTrue(sched.breaker.half_open_probe_inflight)
+                t_probe.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_probe
+                await asyncio.sleep(0.02)
+                self.assertFalse(sched.breaker.half_open_probe_inflight)
+
+                release_holder.set()
+                self.assertEqual((await t_hold).status_code, 200)
+                # Next request succeeds instead of 503 bricking!
+                r_after = await client.post(
+                    "/lanes/interactive/v1/chat/completions",
+                    headers=auth,
+                    json={"model": "chat-default", "messages": [{"role": "user", "content": "after"}]},
+                )
+                self.assertEqual(r_after.status_code, 200)
+
+        # 2. W1-3: Higher-priority P1 evicts queued P3 when max_queue_depth=1
+        cfg2 = _make_config(max_concurrency=1, p0_reserved_slots=0, background_max_concurrency=1, max_queue_depth=1)
+        h2_started = asyncio.Event()
+        h2_release = asyncio.Event()
+
+        async def mock_q(req: httpx.Request) -> httpx.Response:
+            tag = json.loads(req.content.decode())["messages"][0]["content"]
+            if tag == "hold-p3":
+                h2_started.set()
+                await h2_release.wait()
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": tag}}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_q)) as up:
+            router = qr.InferenceQoSRouter(cfg2, api_key="tok", admin_api_key="adm", http_client=up)
+            app = qr.create_app(router)
+            auth = {"Authorization": "Bearer tok"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                t_h = asyncio.create_task(
+                    client.post("/lanes/batch/v1/chat/completions", headers=auth, json={"model": "batch-default", "messages": [{"role": "user", "content": "hold-p3"}]})
+                )
+                await asyncio.wait_for(h2_started.wait(), timeout=2.0)
+                t_p3q = asyncio.create_task(
+                    client.post("/lanes/batch/v1/chat/completions", headers=auth, json={"model": "batch-default", "messages": [{"role": "user", "content": "queued-p3"}]})
+                )
+                await asyncio.sleep(0.03)
+                t_p1 = asyncio.create_task(
+                    client.post("/lanes/interactive/v1/chat/completions", headers=auth, json={"model": "chat-default", "messages": [{"role": "user", "content": "urgent-p1"}]})
+                )
+                await asyncio.sleep(0.03)
+                h2_release.set()
+                r_h, r_p3q, r_p1 = await asyncio.gather(t_h, t_p3q, t_p1)
+                self.assertEqual(r_h.status_code, 200)
+                self.assertEqual(r_p3q.status_code, 429)  # Evicted by P1!
+                self.assertEqual(r_p1.status_code, 200)   # P1 admitted and succeeded!
+
+        # 3. W1-4, W1-5, W1-6: Keyed lane fails closed when env unset, cannot be bypassed via /v1, non-ASCII bearer returns 401
+        raw3 = json.loads((REPO_ROOT / "router.example.json").read_text(encoding="utf-8"))
+        raw3["lanes"]["interactive"]["api_key_env"] = "TEST_LANE_SECRET_XYZ"
+        cfg3 = qr.RouterConfig.from_dict(raw3)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]}))) as up:
+            router = qr.InferenceQoSRouter(cfg3, api_key="global-tok", admin_api_key="adm", http_client=up)
+            app = qr.create_app(router)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # Unset lane env fails closed (401) even with valid global key
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("TEST_LANE_SECRET_XYZ", None)
+                    r_unset = await client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers={"Authorization": "Bearer global-tok"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(r_unset.status_code, 401)
+
+                # Set lane env -> global key rejected on path AND cannot select keyed lane via /v1 workload header
+                with patch.dict(os.environ, {"TEST_LANE_SECRET_XYZ": "lane-only-secret"}, clear=False):
+                    r_path_bad = await client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers={"Authorization": "Bearer global-tok"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(r_path_bad.status_code, 401)
+                    r_path_ok = await client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers={"Authorization": "Bearer lane-only-secret"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(r_path_ok.status_code, 200)
+                    r_v1 = await client.post(
+                        "/v1/chat/completions",
+                        headers={"Authorization": "Bearer global-tok", "X-QoS-Workload": "interactive"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(r_v1.status_code, 200)
+                    self.assertEqual(r_v1.headers["X-QoS-Workload"], "default")  # Did NOT adopt keyed lane!
+
+                # W1-6: Non-ASCII bearer token (decoded from raw latin-1 ASGI header) returns False cleanly (never TypeError 500)
+                from starlette.requests import Request as _StarletteRequest
+                fake_req = _StarletteRequest({"type": "http", "headers": [(b"authorization", b"Bearer caf\xe9")]})
+                self.assertFalse(router._check_bearer(fake_req, "global-tok"))
+
+        # 4. W1-2: /admin/reload applies scheduler mutations on event-loop thread
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "router.json"
+            p.write_text((REPO_ROOT / "router.example.json").read_text(encoding="utf-8"), encoding="utf-8")
+            cfg4 = qr.RouterConfig.load_file(p)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as up:
+                router = qr.InferenceQoSRouter(cfg4, config_path=p, api_key="tok", admin_api_key="adm", http_client=up)
+                called_on_loop = []
+                orig_apply = router.apply_config
+                loop_ref = asyncio.get_running_loop()
+
+                def tracked_apply(new_cfg):
+                    called_on_loop.append(asyncio.get_running_loop() is loop_ref)
+                    return orig_apply(new_cfg)
+
+                router.apply_config = tracked_apply  # type: ignore[method-assign]
+                app = qr.create_app(router)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    r_rel = await client.post("/admin/reload", headers={"Authorization": "Bearer adm"})
+                    self.assertEqual(r_rel.status_code, 200)
+                    self.assertEqual(called_on_loop, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

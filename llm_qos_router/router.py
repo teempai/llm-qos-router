@@ -684,10 +684,28 @@ class BackendScheduler:
             if wake_in is not None:
                 self._schedule_wake(wake_in)
 
-        # Enforce bounded queue depth (with reserved P0 headroom)
+        # Enforce bounded queue depth (with reserved P0 headroom & priority eviction of lower-priority waiters)
         q_limit = self.backend.max_queue_depth + (self.backend.p0_reserved_queue if entry.priority == 0 else 0)
         if self.queue_depth >= q_limit:
-            raise QueueFullError(f"Backend '{self.backend.name}' queue is full ({q_limit})")
+            # Find the lowest-priority (and newest within that priority) active waiter strictly lower than entry
+            evict_cand: _QueueWaiter | None = None
+            for w in self._waiters:
+                if w.removed or w.future.done():
+                    continue
+                if w.priority > entry.priority:
+                    if evict_cand is None or (w.priority, w.sub_priority, w.seq) > (
+                        evict_cand.priority,
+                        evict_cand.sub_priority,
+                        evict_cand.seq,
+                    ):
+                        evict_cand = w
+            if evict_cand is not None:
+                evict_cand.removed = True
+                evict_cand.future.set_exception(
+                    QueueFullError(f"Evicted from '{self.backend.name}' queue by higher-priority request")
+                )
+            else:
+                raise QueueFullError(f"Backend '{self.backend.name}' queue is full ({q_limit})")
 
         self._seq += 1
         probe.seq = self._seq
@@ -848,6 +866,7 @@ class InferenceQoSRouter:
             timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
             follow_redirects=False,
         )
+        self._reload_lock = asyncio.Lock()
         self.schedulers: dict[str, BackendScheduler] = {}
         self._sync_schedulers()
         self._active_supersede: dict[tuple[str, str], RequestEntry] = {}
@@ -882,10 +901,13 @@ class InferenceQoSRouter:
                 self.schedulers[stale].evict_waiters("Backend removed via config reload")
                 del self.schedulers[stale]
 
-    def reload_from_disk(self) -> dict[str, Any]:
+    def load_config_from_disk(self) -> RouterConfig:
         if not self.config_path or not self.config_path.is_file():
             raise RuntimeError("Router config_path is not configured or missing")
-        new_cfg = RouterConfig.load_file(self.config_path)
+        return RouterConfig.load_file(self.config_path)
+
+    def apply_config(self, new_cfg: RouterConfig) -> dict[str, Any]:
+        """Must be called on the event-loop thread so scheduler/future mutations are thread-safe."""
         self.config = new_cfg
         self._sync_schedulers()
         log.info(
@@ -899,6 +921,9 @@ class InferenceQoSRouter:
             "enabled_backends": [k for k, b in self.config.backends.items() if b.enabled],
             "capabilities": list(self.config.capabilities.keys()),
         }
+
+    def reload_from_disk(self) -> dict[str, Any]:
+        return self.apply_config(self.load_config_from_disk())
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -976,15 +1001,20 @@ class InferenceQoSRouter:
         if not expected:
             return False
         token = self._extract_bearer(request)
-        return bool(token) and hmac.compare_digest(token, expected)
+        if not token:
+            return False
+        try:
+            return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+        except (TypeError, ValueError):
+            return False
 
     def check_auth(self, request: Request, lane: LaneConfig | None = None) -> bool:
-        if self.allow_unauthenticated and not self.api_key and not (lane and lane.resolve_api_key()):
-            return True
-        if lane is not None:
+        if lane is not None and lane.api_key_env:
+            # Fail closed: a lane that declares api_key_env NEVER falls back to the global client key
             lane_key = lane.resolve_api_key()
-            if lane_key:
-                return self._check_bearer(request, lane_key)
+            return self._check_bearer(request, lane_key)
+        if self.allow_unauthenticated and not self.api_key:
+            return True
         return self._check_bearer(request, self.api_key)
 
     def check_admin_auth(self, request: Request) -> tuple[bool, int]:
@@ -1022,11 +1052,15 @@ class InferenceQoSRouter:
             default_sub = lane.sub_priority
             prio_floor = lane.priority
         else:
-            # Unscoped /v1/*: never allow header spoofing into P0 lanes or arbitrary capability overrides
+            # Unscoped /v1/*: never allow header spoofing into P0 lanes, keyed lanes, or arbitrary capability overrides
             lane = None
             hdr_workload = _sanitize_token(self._get_prefixed_header(headers, "Workload"))
             hdr_lane = self.config.lanes.get(hdr_workload) if hdr_workload else None
-            if hdr_lane is not None and (hdr_lane.priority > 0 or self.config.scheduler.allow_unscoped_v1_p0):
+            if (
+                hdr_lane is not None
+                and not hdr_lane.api_key_env
+                and (hdr_lane.priority > 0 or self.config.scheduler.allow_unscoped_v1_p0)
+            ):
                 lane = hdr_lane
                 workload = hdr_lane.name
             else:
@@ -1398,57 +1432,47 @@ class InferenceQoSRouter:
                 if not allowed:
                     continue
 
-                if attempt_idx > 0:
-                    self._record_event(
-                        priority=priority,
-                        workload=workload,
-                        capability=cap.name,
-                        backend=rt.backend,
-                        failover=True,
-                    )
-                attempt_idx += 1
-
-                if entry.superseded:
-                    if is_probe:
-                        sched.breaker.finish_probe_neutral()
-                    raise SupersededError("Request superseded")
-                rem_s = entry.remaining_s()
-                if rem_s is not None and rem_s <= 0.0:
-                    if is_probe:
-                        sched.breaker.finish_probe_neutral()
-                    raise DeadlineExceededError("Deadline expired before route attempt")
-
-                try:
-                    queue_ms = await sched.acquire(entry)
-                except QueueFullError:
-                    if is_probe:
-                        sched.breaker.finish_probe_neutral()
-                    self._record_event(
-                        priority=priority,
-                        workload=workload,
-                        capability=cap.name,
-                        backend=rt.backend,
-                        queue_rejected=True,
-                        total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
-                    )
-                    last_err_status = 429
-                    last_err_msg = f"Queue full on '{rt.backend}'"
-                    continue
-                except RouteRevokedError:
-                    if is_probe:
-                        sched.breaker.finish_probe_neutral()
-                    last_err_status = 503
-                    last_err_msg = f"Backend '{rt.backend}' revoked during reload"
-                    continue
-                except (SupersededError, DeadlineExceededError):
-                    if is_probe:
-                        sched.breaker.finish_probe_neutral()
-                    raise
-
+                probe_resolved = False
+                slot_acquired = False
                 slot_handed_off = False
                 slot_executed = False
-                probe_resolved = False
                 try:
+                    if attempt_idx > 0:
+                        self._record_event(
+                            priority=priority,
+                            workload=workload,
+                            capability=cap.name,
+                            backend=rt.backend,
+                            failover=True,
+                        )
+                    attempt_idx += 1
+
+                    if entry.superseded:
+                        raise SupersededError("Request superseded")
+                    rem_s = entry.remaining_s()
+                    if rem_s is not None and rem_s <= 0.0:
+                        raise DeadlineExceededError("Deadline expired before route attempt")
+
+                    try:
+                        queue_ms = await sched.acquire(entry)
+                        slot_acquired = True
+                    except QueueFullError:
+                        self._record_event(
+                            priority=priority,
+                            workload=workload,
+                            capability=cap.name,
+                            backend=rt.backend,
+                            queue_rejected=True,
+                            total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
+                        )
+                        last_err_status = 429
+                        last_err_msg = f"Queue full on '{rt.backend}'"
+                        continue
+                    except RouteRevokedError:
+                        last_err_status = 503
+                        last_err_msg = f"Backend '{rt.backend}' revoked during reload"
+                        continue
+
                     # Re-check backend eligibility after waiting in queue (in case config reloaded)
                     if not self._route_eligible(cap, sched.backend):
                         last_err_status = 503
@@ -1505,9 +1529,6 @@ class InferenceQoSRouter:
                         total_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
 
                         if r.status_code == 429:
-                            probe_resolved = True
-                            if is_probe:
-                                sched.breaker.finish_probe_neutral()
                             last_err_status = 429
                             last_err_msg = "HTTP 429"
                             continue
@@ -1589,9 +1610,6 @@ class InferenceQoSRouter:
 
                     if r.status_code == 429:
                         await r.aclose()
-                        probe_resolved = True
-                        if is_probe:
-                            sched.breaker.finish_probe_neutral()
                         last_err_status = 429
                         last_err_msg = "HTTP 429"
                         continue
@@ -1660,7 +1678,6 @@ class InferenceQoSRouter:
                         if stream_state["cleaned"]:
                             return
                         stream_state["cleaned"] = True
-                        # Release scheduler slot & supersede registry synchronously FIRST so cancellation can never leak them!
                         sched.release(priority, executed=True)
                         self._unregister_supersede(entry)
                         try:
@@ -1790,10 +1807,6 @@ class InferenceQoSRouter:
                         on_cleanup=_cleanup_stream,
                     )
                 except httpx.LocalProtocolError as exc:
-                    # Never let client-induced local protocol error poison backend circuit breakers
-                    if is_probe and not probe_resolved:
-                        sched.breaker.finish_probe_neutral()
-                        probe_resolved = True
                     self._record_event(
                         priority=priority,
                         workload=workload,
@@ -1806,11 +1819,7 @@ class InferenceQoSRouter:
                         status_code=400,
                     )
                 except httpx.TimeoutException as exc:
-                    # Distinguish caller-clamped tight deadline from genuine backend route timeout!
                     if caller_clamped:
-                        if is_probe and not probe_resolved:
-                            sched.breaker.finish_probe_neutral()
-                            probe_resolved = True
                         raise DeadlineExceededError("Caller deadline expired during upstream call")
                     sched.breaker.record_failure(type(exc).__name__)
                     probe_resolved = True
@@ -1832,9 +1841,10 @@ class InferenceQoSRouter:
                     )
                     continue
                 finally:
-                    if not slot_handed_off:
-                        if is_probe and not probe_resolved:
-                            sched.breaker.finish_probe_neutral()
+                    # Guarantees probe flag NEVER leaks even if cancelled while waiting in acquire()!
+                    if is_probe and not probe_resolved:
+                        sched.breaker.finish_probe_neutral()
+                    if slot_acquired and not slot_handed_off:
                         sched.release(priority, executed=slot_executed)
 
             self._record_event(
@@ -1940,7 +1950,10 @@ def create_app(router: InferenceQoSRouter) -> Starlette:
             msg = "Admin endpoints disabled (ROUTER_ADMIN_KEY unset)" if status == 503 else "Unauthorized"
             return JSONResponse({"error": {"message": msg, "type": "auth_error"}}, status_code=status)
         try:
-            res = await asyncio.to_thread(router.reload_from_disk)
+            async with router._reload_lock:
+                # Read & validate config off-thread, then apply scheduler mutations strictly on the event-loop thread!
+                new_cfg = await asyncio.to_thread(router.load_config_from_disk)
+                res = router.apply_config(new_cfg)
             return JSONResponse(res)
         except Exception as exc:
             log.error("Config reload failed: %s", exc)
