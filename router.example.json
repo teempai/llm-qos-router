@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "header_prefix": "X-QoS",
+  "priority_order": [
+    {
+      "priority": 0,
+      "label": "P0",
+      "name": "Realtime & Critical Control",
+      "workloads": ["realtime"],
+      "description": "Strict-deadline traffic that bypasses background concurrency caps via reserved emergency slots and supports latest-wins superseding."
+    },
+    {
+      "priority": 1,
+      "label": "P1",
+      "name": "Interactive Users",
+      "workloads": ["interactive"],
+      "description": "Latency-sensitive interactive traffic that preempts queued background work and triggers yield-to-interactive throttling."
+    },
+    {
+      "priority": 2,
+      "label": "P2",
+      "name": "Background Automation",
+      "workloads": ["background"],
+      "description": "Throughput-oriented multi-step jobs that yield during P0/P1 activity with anti-starvation aging."
+    },
+    {
+      "priority": 3,
+      "label": "P3",
+      "name": "Opportunistic Batch",
+      "workloads": ["batch", "embeddings"],
+      "description": "Low-priority offline indexing, bulk evaluations, and maintenance jobs."
+    }
+  ],
+  "scheduler": {
+    "yield_p2_when_high_active": true,
+    "interactive_hold_ms": 250,
+    "max_yield_hold_ms": 15000,
+    "p3_max_concurrent_fraction": 0.5,
+    "default_timeout_s": 300.0
+  },
+  "lanes": {
+    "realtime": {
+      "priority": 0,
+      "sub_priority": 0,
+      "default_capability": "fast-control",
+      "allowed_capabilities": ["fast-control"],
+      "default_deadline_ms": 1500,
+      "supersede_enabled": true
+    },
+    "interactive": {
+      "priority": 1,
+      "sub_priority": 10,
+      "default_capability": "chat-default",
+      "allowed_capabilities": ["chat-default"],
+      "expose_chat_only": true,
+      "supersede_enabled": false
+    },
+    "background": {
+      "priority": 2,
+      "sub_priority": 20,
+      "default_capability": "worker-default",
+      "supersede_enabled": false
+    },
+    "batch": {
+      "priority": 3,
+      "sub_priority": 40,
+      "default_capability": "batch-default",
+      "supersede_enabled": false
+    },
+    "embeddings": {
+      "priority": 3,
+      "sub_priority": 45,
+      "default_capability": "embeddings",
+      "allowed_capabilities": ["embeddings"],
+      "supersede_enabled": false
+    }
+  },
+  "backends": {
+    "local-primary": {
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key_env": "LOCAL_PRIMARY_API_KEY",
+      "local": true,
+      "tags": ["local", "high_capacity", "zero_retention"],
+      "enabled": true,
+      "max_concurrency": 4,
+      "p0_reserved_slots": 1,
+      "background_max_concurrency": 2,
+      "circuit_failure_threshold": 3,
+      "circuit_cooldown_s": 20.0,
+      "slo_ttft_ms": 4000,
+      "notes": "Primary local OpenAI-compatible inference server (e.g., vLLM, llama.cpp, MLX, Ollama, exo)."
+    },
+    "local-fast": {
+      "base_url": "http://127.0.0.1:8001/v1",
+      "api_key_env": "LOCAL_FAST_API_KEY",
+      "local": true,
+      "tags": ["local", "low_latency", "zero_retention"],
+      "enabled": false,
+      "max_concurrency": 6,
+      "p0_reserved_slots": 2,
+      "background_max_concurrency": 2,
+      "circuit_failure_threshold": 2,
+      "circuit_cooldown_s": 15.0,
+      "slo_ttft_ms": 800,
+      "notes": "Optional low-latency sidecar for small/fast models or embeddings."
+    },
+    "cloud-fallback": {
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "CLOUD_FALLBACK_API_KEY",
+      "local": false,
+      "tags": ["cloud", "high_capacity", "zero_retention"],
+      "enabled": false,
+      "max_concurrency": 12,
+      "p0_reserved_slots": 2,
+      "background_max_concurrency": 6,
+      "circuit_failure_threshold": 3,
+      "circuit_cooldown_s": 30.0,
+      "slo_ttft_ms": 8000,
+      "notes": "Optional remote OpenAI-compatible overflow or fallback endpoint."
+    }
+  },
+  "capabilities": {
+    "chat-default": {
+      "description": "Primary interactive chat capability.",
+      "expose_in_chat_models": true,
+      "require_tags": ["zero_retention"],
+      "default_priority": 1,
+      "routes": [
+        {"backend": "local-primary", "model": "main-chat-model"},
+        {"backend": "cloud-fallback", "model": "cloud-chat-model"}
+      ]
+    },
+    "fast-control": {
+      "description": "Low-latency structured/control inference with strict deadline.",
+      "expose_in_chat_models": false,
+      "require_tags": ["zero_retention"],
+      "default_priority": 0,
+      "default_params": {
+        "temperature": 0
+      },
+      "routes": [
+        {"backend": "local-fast", "model": "fast-small-model", "timeout_s": 1.2},
+        {"backend": "local-primary", "model": "main-chat-model", "timeout_s": 2.5},
+        {"backend": "cloud-fallback", "model": "cloud-chat-model", "timeout_s": 4.0}
+      ]
+    },
+    "worker-default": {
+      "description": "High-throughput background automation capability.",
+      "expose_in_chat_models": false,
+      "default_priority": 2,
+      "routes": [
+        {"backend": "local-primary", "model": "main-chat-model"},
+        {"backend": "cloud-fallback", "model": "cloud-chat-model"}
+      ]
+    },
+    "batch-default": {
+      "description": "Opportunistic offline batch inference.",
+      "expose_in_chat_models": false,
+      "default_priority": 3,
+      "routes": [
+        {"backend": "local-primary", "model": "main-chat-model"}
+      ]
+    },
+    "embeddings": {
+      "description": "Vector embeddings endpoint.",
+      "expose_in_chat_models": false,
+      "default_priority": 3,
+      "routes": [
+        {"backend": "local-fast", "model": "local-embed-model"},
+        {"backend": "local-primary", "model": "local-embed-model"}
+      ]
+    }
+  }
+}
