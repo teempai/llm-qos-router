@@ -6,13 +6,14 @@ Sits in front of one or more OpenAI-compatible inference servers (vLLM, llama.cp
 MLX/vllm-mlx, exo, Ollama, SGLang, LiteLLM, or remote APIs) and provides:
   - 4-tier priority scheduling (P0 Realtime > P1 Interactive > P2 Background > P3 Batch)
   - Reserved P0 emergency slots + yield-to-interactive throttling with anti-starvation aging
-  - Authoritative path-scoped lanes (/lanes/{lane}/v1/...) with priority floors & capability allowlists
-  - Latest-wins superseding (X-Supersede-Key) that cancels both queued AND in-flight stale requests
-  - End-to-end deadline enforcement (<prefix>-Deadline-Ms)
-  - Tag-gated capability routing (backend tags + capability require_tags) with failover & circuit breakers
-  - Streaming SSE pass-through with upstream abort on client disconnect or supersede
-  - Live per-priority / per-workload / per-capability / per-backend metrics (/admin/metrics)
-  - Zero-downtime hot config reload (POST /admin/reload)
+  - Authoritative path-scoped lanes (/lanes/{lane}/v1/...) with priority floors,
+    fail-closed capability allowlists, and optional per-lane API keys
+  - Latest-wins superseding (X-Supersede-Key) on enabled lanes (cancels queued & in-flight)
+  - End-to-end deadline enforcement (<prefix>-Deadline-Ms) without breaker poisoning
+  - Tag-gated capability routing (backend tags + capability require_tags), enforced params,
+    ordered failover, and half-open circuit breakers
+  - Streaming SSE pass-through with shielded, guaranteed slot & connection cleanup
+  - Bounded-cardinality live metrics (/admin/metrics) & hot reload (POST /admin/reload)
 """
 
 from __future__ import annotations
@@ -24,11 +25,15 @@ import dataclasses
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import time
+import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+import anyio
 import httpx
 import uvicorn
 from starlette.applications import Starlette
@@ -45,14 +50,30 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("llm_qos_router")
 
 DEFAULT_CONFIG_PATH = Path(os.environ.get("ROUTER_CONFIG_PATH", "router.json"))
-ROUTER_HOST = os.environ.get("ROUTER_HOST", "0.0.0.0")
+ROUTER_HOST = os.environ.get("ROUTER_HOST", "127.0.0.1")
 ROUTER_PORT = int(os.environ.get("ROUTER_PORT", "4000"))
 
 PRIORITY_LABELS = {0: "P0", 1: "P1", 2: "P2", 3: "P3"}
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+SAFE_HEADER_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,31}$")
+BLOCKED_PROXY_BODY_KEYS = frozenset({
+    "extra_body",
+    "provider",
+    "api_base",
+    "base_url",
+    "api_key",
+    "mock_response",
+    "custom_llm_provider",
+    "fallbacks",
+    "cache",
+    "metadata",
+})
+MAX_ERROR_READ_BYTES = 65536
+MAX_SSE_LINE_BUF_BYTES = 65536
 
 
 def parse_priority(raw: str | int | None, default: int = 1) -> int:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return default
     if isinstance(raw, int):
         return max(0, min(3, raw))
@@ -76,6 +97,21 @@ def parse_priority(raw: str | int | None, default: int = 1) -> int:
     return mapping.get(s, default)
 
 
+def _sanitize_token(raw: str | None) -> str:
+    s = (raw or "").strip()
+    return s if SAFE_TOKEN_RE.match(s) else ""
+
+
+def _safe_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        n = int(val)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def _percentile(values: list[float], p: float) -> float | None:
     if not values:
         return None
@@ -88,14 +124,12 @@ def _extract_cached_tokens(usage: dict[str, Any]) -> int:
     if not isinstance(usage, dict):
         return 0
     for key in ("cached_tokens", "prompt_cache_hit_tokens"):
-        val = usage.get(key)
-        if isinstance(val, (int, float)) and val > 0:
-            return int(val)
+        n = _safe_int(usage.get(key))
+        if n > 0:
+            return n
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict):
-        val = details.get("cached_tokens")
-        if isinstance(val, (int, float)) and val > 0:
-            return int(val)
+        return _safe_int(details.get("cached_tokens"))
     return 0
 
 
@@ -105,6 +139,14 @@ class SupersededError(Exception):
 
 class DeadlineExceededError(Exception):
     """Raised when a request's deadline expires before dispatch or completion."""
+
+
+class QueueFullError(Exception):
+    """Raised when a backend's priority queue is at capacity."""
+
+
+class RouteRevokedError(Exception):
+    """Raised when a backend is disabled/removed while a request was waiting in its queue."""
 
 
 @dataclasses.dataclass
@@ -119,6 +161,8 @@ class BackendConfig:
     max_concurrency: int = 8
     p0_reserved_slots: int = 1
     background_max_concurrency: int = 4
+    max_queue_depth: int = 64
+    p0_reserved_queue: int = 16
     circuit_failure_threshold: int = 3
     circuit_cooldown_s: float = 20.0
     slo_ttft_ms: float = 5000.0
@@ -148,6 +192,7 @@ class CapabilityConfig:
     require_tags: frozenset[str] = frozenset()
     default_priority: int = 1
     default_params: dict[str, Any] = dataclasses.field(default_factory=dict)
+    enforced_params: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -158,8 +203,15 @@ class LaneConfig:
     default_capability: str = ""
     allowed_capabilities: list[str] = dataclasses.field(default_factory=list)
     default_deadline_ms: int | None = None
+    max_deadline_ms: int | None = None
     supersede_enabled: bool = False
     expose_chat_only: bool = False
+    api_key_env: str = ""
+
+    def resolve_api_key(self) -> str:
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env, "").strip()
+        return ""
 
 
 @dataclasses.dataclass
@@ -169,6 +221,13 @@ class SchedulerConfig:
     max_yield_hold_ms: float = 15000.0
     p3_max_concurrent_fraction: float = 0.5
     default_timeout_s: float = 300.0
+    max_request_bytes: int = 10 * 1024 * 1024
+    body_read_timeout_s: float = 15.0
+    max_deadline_ms: int = 300000
+    max_stream_duration_s: float = 600.0
+    unscoped_v1_min_priority: int = 1
+    allow_unscoped_v1_p0: bool = False
+    accept_legacy_qos_headers: bool = False
 
 
 @dataclasses.dataclass
@@ -182,10 +241,12 @@ class RouterConfig:
     capabilities: dict[str, CapabilityConfig]
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "RouterConfig":
+    def from_dict(cls, raw: dict[str, Any], *, allow_inline_api_key: bool = True) -> "RouterConfig":
         if not isinstance(raw, dict):
             raise ValueError("Router config root must be a JSON object")
         header_prefix = str(raw.get("header_prefix") or "X-QoS").strip().rstrip("-") or "X-QoS"
+        if not SAFE_HEADER_PREFIX_RE.match(header_prefix):
+            raise ValueError(f"Invalid header_prefix: {header_prefix!r}")
         sc_raw = raw.get("scheduler") or {}
         scheduler = SchedulerConfig(
             yield_p2_when_high_active=bool(sc_raw.get("yield_p2_when_high_active", True)),
@@ -193,32 +254,55 @@ class RouterConfig:
             max_yield_hold_ms=max(100.0, float(sc_raw.get("max_yield_hold_ms", 15000.0))),
             p3_max_concurrent_fraction=max(0.1, min(1.0, float(sc_raw.get("p3_max_concurrent_fraction", 0.5)))),
             default_timeout_s=max(1.0, float(sc_raw.get("default_timeout_s", 300.0))),
+            max_request_bytes=max(4096, int(sc_raw.get("max_request_bytes", 10 * 1024 * 1024))),
+            body_read_timeout_s=max(1.0, float(sc_raw.get("body_read_timeout_s", 15.0))),
+            max_deadline_ms=max(1000, int(sc_raw.get("max_deadline_ms", 300000))),
+            max_stream_duration_s=max(10.0, float(sc_raw.get("max_stream_duration_s", 600.0))),
+            unscoped_v1_min_priority=parse_priority(sc_raw.get("unscoped_v1_min_priority", 1), default=1),
+            allow_unscoped_v1_p0=bool(sc_raw.get("allow_unscoped_v1_p0", False)),
+            accept_legacy_qos_headers=bool(sc_raw.get("accept_legacy_qos_headers", False)),
         )
         lanes: dict[str, LaneConfig] = {}
         for lname, lraw in (raw.get("lanes") or {}).items():
             if not isinstance(lraw, dict):
                 continue
+            if not SAFE_TOKEN_RE.match(str(lname)):
+                raise ValueError(f"Invalid lane name: {lname!r}")
+            default_cap = str(lraw.get("default_capability") or "").strip()
+            allowed_caps = [str(c).strip() for c in (lraw.get("allowed_capabilities") or []) if str(c).strip()]
+            # Fail closed: if allowed_capabilities is omitted, restrict the lane to its default_capability
+            if not allowed_caps and default_cap:
+                allowed_caps = [default_cap]
+            def_dl = int(lraw["default_deadline_ms"]) if lraw.get("default_deadline_ms") is not None else None
+            max_dl = int(lraw["max_deadline_ms"]) if lraw.get("max_deadline_ms") is not None else def_dl
             lanes[lname] = LaneConfig(
                 name=lname,
                 priority=parse_priority(lraw.get("priority", 1), default=1),
                 sub_priority=int(lraw.get("sub_priority", 10)),
-                default_capability=str(lraw.get("default_capability") or "").strip(),
-                allowed_capabilities=[
-                    str(c).strip() for c in (lraw.get("allowed_capabilities") or []) if str(c).strip()
-                ],
-                default_deadline_ms=(
-                    int(lraw["default_deadline_ms"])
-                    if lraw.get("default_deadline_ms") is not None
-                    else None
-                ),
+                default_capability=default_cap,
+                allowed_capabilities=allowed_caps,
+                default_deadline_ms=def_dl,
+                max_deadline_ms=max_dl,
                 supersede_enabled=bool(lraw.get("supersede_enabled", False)),
                 expose_chat_only=bool(lraw.get("expose_chat_only", False)),
+                api_key_env=str(lraw.get("api_key_env") or "").strip(),
             )
 
         backends: dict[str, BackendConfig] = {}
         for bname, braw in (raw.get("backends") or {}).items():
             if not isinstance(braw, dict):
                 continue
+            if not SAFE_TOKEN_RE.match(str(bname)):
+                raise ValueError(f"Invalid backend name: {bname!r}")
+            base_url = str(braw.get("base_url") or "").rstrip("/")
+            parsed_url = urllib.parse.urlsplit(base_url)
+            if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+                raise ValueError(f"Backend '{bname}' has invalid base_url (must be http/https with host)")
+            inline_key = str(braw.get("api_key") or "").strip()
+            if inline_key and not allow_inline_api_key:
+                raise ValueError(
+                    f"Backend '{bname}' contains inline plaintext 'api_key'; use 'api_key_env' instead"
+                )
             max_c = max(1, int(braw.get("max_concurrency", 8)))
             p0_res = max(0, min(max_c - 1, int(braw.get("p0_reserved_slots", 1)))) if max_c > 1 else 0
             bg_max = max(
@@ -231,15 +315,17 @@ class RouterConfig:
             tags = frozenset(str(t).strip() for t in (braw.get("tags") or []) if str(t).strip())
             backends[bname] = BackendConfig(
                 name=bname,
-                base_url=str(braw.get("base_url") or "").rstrip("/"),
+                base_url=base_url,
                 api_key_env=str(braw.get("api_key_env") or "").strip(),
-                api_key_static=str(braw.get("api_key") or "").strip(),
+                api_key_static=inline_key,
                 local=bool(braw.get("local", False)),
                 tags=tags,
                 enabled=bool(braw.get("enabled", True)),
                 max_concurrency=max_c,
                 p0_reserved_slots=p0_res,
                 background_max_concurrency=bg_max,
+                max_queue_depth=max(1, int(braw.get("max_queue_depth", 64))),
+                p0_reserved_queue=max(0, int(braw.get("p0_reserved_queue", 16))),
                 circuit_failure_threshold=max(1, int(braw.get("circuit_failure_threshold", 3))),
                 circuit_cooldown_s=max(1.0, float(braw.get("circuit_cooldown_s", 20.0))),
                 slo_ttft_ms=max(0.0, float(braw.get("slo_ttft_ms", 5000.0))),
@@ -250,6 +336,8 @@ class RouterConfig:
         for cname, craw in (raw.get("capabilities") or {}).items():
             if not isinstance(craw, dict):
                 continue
+            if not SAFE_TOKEN_RE.match(str(cname)):
+                raise ValueError(f"Invalid capability name: {cname!r}")
             routes: list[RouteTarget] = []
             for r in craw.get("routes") or []:
                 if not isinstance(r, dict):
@@ -258,7 +346,11 @@ class RouterConfig:
                 m = str(r.get("model") or "").strip()
                 if not b or not m:
                     continue
-                t_s = float(r["timeout_s"]) if r.get("timeout_s") is not None else None
+                t_s: float | None = None
+                if r.get("timeout_s") is not None:
+                    t_s = float(r["timeout_s"])
+                    if not math.isfinite(t_s) or t_s <= 0.0:
+                        raise ValueError(f"Invalid timeout_s for capability '{cname}' route '{b}'")
                 routes.append(RouteTarget(backend=b, model=m, timeout_s=t_s))
             req_tags = frozenset(str(t).strip() for t in (craw.get("require_tags") or []) if str(t).strip())
             capabilities[cname] = CapabilityConfig(
@@ -269,6 +361,7 @@ class RouterConfig:
                 require_tags=req_tags,
                 default_priority=parse_priority(craw.get("default_priority", 1), default=1),
                 default_params=dict(craw.get("default_params") or {}),
+                enforced_params=dict(craw.get("enforced_params") or {}),
             )
 
         return cls(
@@ -284,32 +377,61 @@ class RouterConfig:
     @classmethod
     def load_file(cls, path: Path) -> "RouterConfig":
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return cls.from_dict(raw)
+        return cls.from_dict(raw, allow_inline_api_key=False)
 
 
 class CircuitBreaker:
+    """Three-state circuit breaker (closed -> open -> single-probe half-open)."""
+
     def __init__(self, failure_threshold: int = 3, cooldown_s: float = 20.0):
         self.failure_threshold = max(1, failure_threshold)
         self.cooldown_s = max(1.0, cooldown_s)
         self.consecutive_failures = 0
         self.open_until_mono = 0.0
+        self.half_open_probe_inflight = False
         self.last_error = ""
         self.total_trips = 0
         self.slo_breaches = 0
 
-    def is_open(self, now: float | None = None) -> bool:
+    def state(self, now: float | None = None) -> str:
         t = time.monotonic() if now is None else now
-        return t < self.open_until_mono
+        if self.open_until_mono <= 0.0:
+            return "closed"
+        if t < self.open_until_mono:
+            return "open"
+        return "half_open"
+
+    def is_open(self, now: float | None = None) -> bool:
+        return self.state(now) == "open"
+
+    def try_enter(self, now: float | None = None) -> tuple[bool, bool]:
+        """Returns (allowed, is_half_open_probe)."""
+        st = self.state(now)
+        if st == "closed":
+            return True, False
+        if st == "open":
+            return False, False
+        # Half-open: permit exactly one probe request at a time to prevent thundering herd
+        if self.half_open_probe_inflight:
+            return False, False
+        self.half_open_probe_inflight = True
+        return True, True
+
+    def finish_probe_neutral(self) -> None:
+        self.half_open_probe_inflight = False
 
     def record_success(self) -> None:
         self.consecutive_failures = 0
         self.open_until_mono = 0.0
+        self.half_open_probe_inflight = False
         self.last_error = ""
 
     def record_failure(self, err: str) -> bool:
+        was_probe = self.half_open_probe_inflight
+        self.half_open_probe_inflight = False
         self.consecutive_failures += 1
-        self.last_error = str(err)[:120]
-        if self.consecutive_failures >= self.failure_threshold:
+        self.last_error = str(err)[:80]
+        if was_probe or self.consecutive_failures >= self.failure_threshold:
             self.open_until_mono = time.monotonic() + self.cooldown_s
             self.total_trips += 1
             return True
@@ -320,11 +442,11 @@ class CircuitBreaker:
 
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
-        open_now = now < self.open_until_mono
+        st = self.state(now)
         return {
-            "state": "open" if open_now else "closed",
+            "state": st,
             "consecutive_failures": self.consecutive_failures,
-            "open_remaining_s": round(max(0.0, self.open_until_mono - now), 2) if open_now else 0.0,
+            "open_remaining_s": round(max(0.0, self.open_until_mono - now), 2) if st == "open" else 0.0,
             "total_trips": self.total_trips,
             "slo_breaches": self.slo_breaches,
             "last_error": self.last_error,
@@ -339,6 +461,7 @@ class _QueueWaiter:
     enqueued_mono: float
     future: asyncio.Future
     entry: "RequestEntry"
+    scheduler: "BackendScheduler"
     removed: bool = False
 
 
@@ -378,6 +501,7 @@ class RequestEntry:
         if w is not None and not w.future.done():
             w.removed = True
             w.future.set_exception(SupersededError("Superseded by newer request"))
+            w.scheduler._dispatch_ready()
         t = self.inflight_task
         if t is not None and not t.done():
             t.cancel()
@@ -401,11 +525,22 @@ class BackendScheduler:
         self._wake_at_mono: float = 0.0
 
     def update_config(self, backend: BackendConfig, sched_cfg: SchedulerConfig) -> None:
+        was_enabled = self.backend.enabled
         self.backend = backend
         self.sched_cfg = sched_cfg
         self.breaker.failure_threshold = backend.circuit_failure_threshold
         self.breaker.cooldown_s = backend.circuit_cooldown_s
-        self._dispatch_ready()
+        if was_enabled and not backend.enabled:
+            self.evict_waiters("Backend disabled via config reload")
+        else:
+            self._dispatch_ready()
+
+    def evict_waiters(self, reason: str) -> None:
+        for w in list(self._waiters):
+            w.removed = True
+            if not w.future.done():
+                w.future.set_exception(RouteRevokedError(reason))
+        self._waiters.clear()
 
     @property
     def total_inflight(self) -> int:
@@ -539,6 +674,7 @@ class BackendScheduler:
             enqueued_mono=t0,
             future=asyncio.get_running_loop().create_future(),
             entry=entry,
+            scheduler=self,
         )
         if not has_ahead:
             ok, wake_in = self._can_admit(probe, t0, has_p0_waiting=has_p0, has_high_waiting=has_high)
@@ -547,6 +683,11 @@ class BackendScheduler:
                 return 0.0
             if wake_in is not None:
                 self._schedule_wake(wake_in)
+
+        # Enforce bounded queue depth (with reserved P0 headroom)
+        q_limit = self.backend.max_queue_depth + (self.backend.p0_reserved_queue if entry.priority == 0 else 0)
+        if self.queue_depth >= q_limit:
+            raise QueueFullError(f"Backend '{self.backend.name}' queue is full ({q_limit})")
 
         self._seq += 1
         probe.seq = self._seq
@@ -568,7 +709,7 @@ class BackendScheduler:
             if probe.future.done() and not probe.future.cancelled():
                 try:
                     if probe.future.result():
-                        self.release(entry.priority)
+                        self.release(entry.priority, executed=False)
                 except Exception:
                     pass
             elif not probe.future.done():
@@ -580,7 +721,7 @@ class BackendScheduler:
             if probe.future.done() and not probe.future.cancelled():
                 try:
                     if probe.future.result():
-                        self.release(entry.priority)
+                        self.release(entry.priority, executed=False)
                 except Exception:
                     pass
             elif not probe.future.done():
@@ -593,9 +734,9 @@ class BackendScheduler:
 
         return round((time.monotonic() - t0) * 1000.0, 2)
 
-    def release(self, priority: int) -> None:
+    def release(self, priority: int, *, executed: bool = True) -> None:
         self._inflight[priority] = max(0, self._inflight[priority] - 1)
-        if priority <= 1:
+        if executed and priority <= 1:
             self._last_high_finish_mono = time.monotonic()
         self._dispatch_ready()
 
@@ -608,10 +749,10 @@ class BackendScheduler:
             "enabled": self.backend.enabled,
             "local": self.backend.local,
             "tags": sorted(self.backend.tags),
-            "base_url": self.backend.base_url,
             "max_concurrency": self.backend.max_concurrency,
             "p0_reserved_slots": self.backend.p0_reserved_slots,
             "background_max_concurrency": self.backend.background_max_concurrency,
+            "max_queue_depth": self.backend.max_queue_depth,
             "inflight_total": self.total_inflight,
             "inflight_by_priority": {PRIORITY_LABELS[p]: self._inflight[p] for p in range(4)},
             "queued_total": self.queue_depth,
@@ -627,6 +768,7 @@ class MetricsBucket:
         self.errors = 0
         self.superseded = 0
         self.deadline_expired = 0
+        self.queue_rejected = 0
         self.failovers = 0
         self.prompt_tokens = 0
         self.completion_tokens = 0
@@ -650,6 +792,7 @@ class MetricsBucket:
             "errors": self.errors,
             "superseded": self.superseded,
             "deadline_expired": self.deadline_expired,
+            "queue_rejected": self.queue_rejected,
             "failovers": self.failovers,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -664,6 +807,21 @@ class MetricsBucket:
         }
 
 
+class _GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees idempotent async cleanup even on pre-iteration disconnect."""
+
+    def __init__(self, *args: Any, on_cleanup: Callable[[], Awaitable[None]], **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._on_cleanup = on_cleanup
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._on_cleanup()
+
+
 class InferenceQoSRouter:
     """Stateful engine managing backends, capability routing, superseding, and telemetry."""
 
@@ -674,17 +832,21 @@ class InferenceQoSRouter:
         config_path: Path | None = None,
         api_key: str = "",
         admin_api_key: str = "",
+        allow_unauthenticated: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ):
         self.config = config
         self.config_path = config_path
         self.api_key = api_key
-        self.admin_api_key = admin_api_key or api_key
+        # Never silently fall back to client api_key for admin endpoints!
+        self.admin_api_key = admin_api_key
+        self.allow_unauthenticated = allow_unauthenticated
         self.started_at = time.time()
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             limits=httpx.Limits(max_connections=128, max_keepalive_connections=32),
             timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
+            follow_redirects=False,
         )
         self.schedulers: dict[str, BackendScheduler] = {}
         self._sync_schedulers()
@@ -703,7 +865,7 @@ class InferenceQoSRouter:
         val = headers.get(self._hdr_name(suffix).lower())
         if val is not None:
             return str(val).strip()
-        if self.config.header_prefix.lower() != "x-qos":
+        if self.config.scheduler.accept_legacy_qos_headers and self.config.header_prefix.lower() != "x-qos":
             fallback = headers.get(f"x-qos-{suffix}".lower())
             if fallback is not None:
                 return str(fallback).strip()
@@ -717,6 +879,7 @@ class InferenceQoSRouter:
                 self.schedulers[bname] = BackendScheduler(bcfg, self.config.scheduler)
         for stale in list(self.schedulers.keys()):
             if stale not in self.config.backends:
+                self.schedulers[stale].evict_waiters("Backend removed via config reload")
                 del self.schedulers[stale]
 
     def reload_from_disk(self) -> dict[str, Any]:
@@ -726,8 +889,7 @@ class InferenceQoSRouter:
         self.config = new_cfg
         self._sync_schedulers()
         log.info(
-            "Reloaded router config from %s (backends=%d, capabilities=%d)",
-            self.config_path,
+            "Reloaded router config (backends=%d, capabilities=%d)",
             len(self.config.backends),
             len(self.config.capabilities),
         )
@@ -749,6 +911,11 @@ class InferenceQoSRouter:
             store[key] = b
         return b
 
+    def _metric_workload_key(self, workload: str) -> str:
+        if workload in self.config.lanes or workload == "default":
+            return workload
+        return "other"
+
     def _record_event(
         self,
         *,
@@ -761,6 +928,7 @@ class InferenceQoSRouter:
         error: bool = False,
         superseded: bool = False,
         deadline_expired: bool = False,
+        queue_rejected: bool = False,
         failover: bool = False,
         queue_ms: float | None = None,
         ttft_ms: float | None = None,
@@ -769,7 +937,7 @@ class InferenceQoSRouter:
     ) -> None:
         targets = [
             self._bucket(self.metrics_by_priority, PRIORITY_LABELS[priority]),
-            self._bucket(self.metrics_by_workload, workload),
+            self._bucket(self.metrics_by_workload, self._metric_workload_key(workload)),
             self._bucket(self.metrics_by_capability, capability),
         ]
         if backend:
@@ -785,6 +953,8 @@ class InferenceQoSRouter:
                 m.superseded += 1
             if deadline_expired:
                 m.deadline_expired += 1
+            if queue_rejected:
+                m.queue_rejected += 1
             if failover:
                 m.failovers += 1
             if queue_ms is not None:
@@ -794,22 +964,33 @@ class InferenceQoSRouter:
             if total_ms is not None:
                 m.total_ms.append(total_ms)
             if isinstance(usage, dict):
-                m.prompt_tokens += int(usage.get("prompt_tokens") or 0)
-                m.completion_tokens += int(usage.get("completion_tokens") or 0)
+                m.prompt_tokens += _safe_int(usage.get("prompt_tokens"))
+                m.completion_tokens += _safe_int(usage.get("completion_tokens"))
                 m.cached_tokens += _extract_cached_tokens(usage)
+
+    def _extract_bearer(self, request: Request) -> str:
+        auth = request.headers.get("authorization", "")
+        return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
 
     def _check_bearer(self, request: Request, expected: str) -> bool:
         if not expected:
-            return True
-        auth = request.headers.get("authorization", "")
-        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            return False
+        token = self._extract_bearer(request)
         return bool(token) and hmac.compare_digest(token, expected)
 
-    def check_auth(self, request: Request) -> bool:
+    def check_auth(self, request: Request, lane: LaneConfig | None = None) -> bool:
+        if self.allow_unauthenticated and not self.api_key and not (lane and lane.resolve_api_key()):
+            return True
+        if lane is not None:
+            lane_key = lane.resolve_api_key()
+            if lane_key:
+                return self._check_bearer(request, lane_key)
         return self._check_bearer(request, self.api_key)
 
-    def check_admin_auth(self, request: Request) -> bool:
-        return self._check_bearer(request, self.admin_api_key)
+    def check_admin_auth(self, request: Request) -> tuple[bool, int]:
+        if not self.admin_api_key:
+            return False, 503
+        return (True, 200) if self._check_bearer(request, self.admin_api_key) else (False, 401)
 
     def resolve_lane_and_capability(
         self,
@@ -817,36 +998,72 @@ class InferenceQoSRouter:
         lane_name: str | None,
         headers: Any,
         requested_model: str,
-    ) -> tuple[LaneConfig | None, str, int, int, CapabilityConfig | None, str | None]:
+    ) -> tuple[LaneConfig | None, str, int, int, CapabilityConfig | None, int | None, str | None]:
         path_lane = (lane_name or "").strip()
-        hdr_workload = self._get_prefixed_header(headers, "Workload")
-        raw_workload = path_lane or hdr_workload
-        lane = self.config.lanes.get(raw_workload) if raw_workload else None
+        if path_lane:
+            if not SAFE_TOKEN_RE.match(path_lane) or path_lane not in self.config.lanes:
+                return None, "other", 1, 10, None, 404, f"Unknown lane '{path_lane[:32]}'"
+            lane = self.config.lanes[path_lane]
+            workload = lane.name
+            cap_override = _sanitize_token(self._get_prefixed_header(headers, "Capability"))
+            cap_name = cap_override or requested_model.strip() or lane.default_capability
+            cap = self.config.capabilities.get(cap_name)
+            if lane.allowed_capabilities and cap_name not in lane.allowed_capabilities:
+                return (
+                    lane,
+                    workload,
+                    lane.priority,
+                    lane.sub_priority,
+                    None,
+                    403,
+                    f"Capability '{cap_name}' is not permitted on lane '{lane.name}'",
+                )
+            default_prio = lane.priority
+            default_sub = lane.sub_priority
+            prio_floor = lane.priority
+        else:
+            # Unscoped /v1/*: never allow header spoofing into P0 lanes or arbitrary capability overrides
+            lane = None
+            hdr_workload = _sanitize_token(self._get_prefixed_header(headers, "Workload"))
+            hdr_lane = self.config.lanes.get(hdr_workload) if hdr_workload else None
+            if hdr_lane is not None and (hdr_lane.priority > 0 or self.config.scheduler.allow_unscoped_v1_p0):
+                lane = hdr_lane
+                workload = hdr_lane.name
+            else:
+                workload = "default"
 
-        cap_override = self._get_prefixed_header(headers, "Capability")
-        cap_name = cap_override or requested_model.strip() or (lane.default_capability if lane else "")
-        cap = self.config.capabilities.get(cap_name)
-
-        if lane and lane.allowed_capabilities and cap_name not in lane.allowed_capabilities:
-            return (
-                lane,
-                raw_workload,
-                lane.priority,
-                lane.sub_priority,
-                None,
-                f"Capability '{cap_name}' is not permitted on lane '{lane.name}'",
-            )
-
-        workload = raw_workload or (cap_name if cap_name in self.config.lanes else "default")
-        default_prio = lane.priority if lane else (cap.default_priority if cap else 1)
-        default_sub = lane.sub_priority if lane else (default_prio * 10 + 5)
+            cap_name = requested_model.strip() or (lane.default_capability if lane else "")
+            cap = self.config.capabilities.get(cap_name)
+            if cap is not None and cap.default_priority == 0 and not self.config.scheduler.allow_unscoped_v1_p0:
+                return (
+                    lane,
+                    workload,
+                    1,
+                    10,
+                    None,
+                    403,
+                    f"P0 capability '{cap_name}' must be invoked via its authorized /lanes/{{lane}}/v1 endpoint",
+                )
+            if lane and lane.allowed_capabilities and cap_name not in lane.allowed_capabilities:
+                return (
+                    lane,
+                    workload,
+                    lane.priority,
+                    lane.sub_priority,
+                    None,
+                    403,
+                    f"Capability '{cap_name}' is not permitted on lane '{lane.name}'",
+                )
+            min_v1 = self.config.scheduler.unscoped_v1_min_priority
+            default_prio = max(min_v1, lane.priority if lane else (cap.default_priority if cap else min_v1))
+            default_sub = lane.sub_priority if lane else (default_prio * 10 + 5)
+            prio_floor = default_prio
 
         prio_hdr = self._get_prefixed_header(headers, "Priority")
         requested_prio = parse_priority(prio_hdr or None, default=default_prio)
-        prio_floor = lane.priority if lane else (cap.default_priority if cap else 1)
         priority = max(prio_floor, requested_prio)
         sub_priority = default_sub if priority == default_prio else (priority * 10)
-        return lane, workload, priority, sub_priority, cap, None
+        return lane, workload, priority, sub_priority, cap, None, None
 
     def _route_eligible(self, cap: CapabilityConfig, backend: BackendConfig) -> bool:
         if not backend.enabled:
@@ -856,24 +1073,28 @@ class InferenceQoSRouter:
         return True
 
     def select_routes(self, cap: CapabilityConfig) -> list[tuple[RouteTarget, BackendScheduler]]:
-        healthy: list[tuple[RouteTarget, BackendScheduler]] = []
-        opened: list[tuple[RouteTarget, BackendScheduler]] = []
         now = time.monotonic()
+        closed_routes: list[tuple[RouteTarget, BackendScheduler]] = []
+        half_open_routes: list[tuple[RouteTarget, BackendScheduler]] = []
         for rt in cap.routes:
             sched = self.schedulers.get(rt.backend)
             if not sched or not self._route_eligible(cap, sched.backend):
                 continue
-            if sched.breaker.is_open(now):
-                opened.append((rt, sched))
-            else:
-                healthy.append((rt, sched))
-        if healthy:
-            return healthy + opened
-        opened.sort(key=lambda pair: pair[1].breaker.open_until_mono)
-        return opened
+            st = sched.breaker.state(now)
+            if st == "closed":
+                closed_routes.append((rt, sched))
+            elif st == "half_open" and not sched.breaker.half_open_probe_inflight:
+                half_open_routes.append((rt, sched))
+            # Open circuits are skipped (fail fast with 503 if all circuits are open!)
+        return closed_routes + half_open_routes
 
-    def list_models_payload(self, lane_name: str | None = None) -> dict[str, Any]:
-        lane = self.config.lanes.get(lane_name) if lane_name else None
+    def list_models_payload(self, lane_name: str | None = None) -> tuple[int, dict[str, Any]]:
+        lane: LaneConfig | None = None
+        if lane_name is not None:
+            lname = lane_name.strip()
+            if not SAFE_TOKEN_RE.match(lname) or lname not in self.config.lanes:
+                return 404, {"error": {"message": f"Unknown lane '{lname[:32]}'", "type": "invalid_request_error"}}
+            lane = self.config.lanes[lname]
         chat_only = bool(lane and lane.expose_chat_only)
         items = []
         now_i = int(time.time())
@@ -881,6 +1102,8 @@ class InferenceQoSRouter:
             if chat_only and not cap.expose_in_chat_models:
                 continue
             if lane and lane.allowed_capabilities and cname not in lane.allowed_capabilities:
+                continue
+            if lane is None and cap.default_priority == 0 and not self.config.scheduler.allow_unscoped_v1_p0:
                 continue
             active_routes = [
                 rt for rt in cap.routes
@@ -894,7 +1117,7 @@ class InferenceQoSRouter:
                 "created": now_i,
                 "owned_by": f"qos-router:{active_routes[0].backend}",
             })
-        return {"object": "list", "data": items}
+        return 200, {"object": "list", "data": items}
 
     def capabilities_payload(self) -> dict[str, Any]:
         caps = {}
@@ -941,7 +1164,7 @@ class InferenceQoSRouter:
         return {
             "uptime_s": round(time.time() - self.started_at, 1),
             "scheduler": dataclasses.asdict(self.config.scheduler),
-            "active_supersede_keys": sorted(f"{w}:{k}" for w, k in self._active_supersede.keys()),
+            "active_supersede_count": len(self._active_supersede),
             "backends": {k: s.snapshot() for k, s in self.schedulers.items()},
             "by_priority": {k: m.snapshot() for k, m in self.metrics_by_priority.items()},
             "by_workload": {k: m.snapshot() for k, m in self.metrics_by_workload.items()},
@@ -956,7 +1179,7 @@ class InferenceQoSRouter:
         scoped = (entry.workload, key)
         prev = self._active_supersede.get(scoped)
         if prev is not None and prev is not entry:
-            log.info("Superseding stale request on key=%s (workload=%s)", key, prev.workload)
+            log.info("Superseding stale request (workload=%s)", prev.workload)
             prev.trigger_supersede()
         self._active_supersede[scoped] = entry
 
@@ -993,25 +1216,85 @@ class InferenceQoSRouter:
             hdrs[self._hdr_name("TTFT-Ms")] = str(int(round(ttft_ms)))
         return hdrs
 
+    async def _read_bounded_json(self, request: Request) -> tuple[dict[str, Any] | None, Response | None]:
+        max_bytes = self.config.scheduler.max_request_bytes
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                cl = int(raw_cl)
+            except ValueError:
+                return None, JSONResponse({"error": {"message": "Invalid Content-Length", "type": "invalid_request_error"}}, status_code=400)
+            if cl < 0 or cl > max_bytes:
+                return None, JSONResponse({"error": {"message": "Request body too large", "type": "invalid_request_error"}}, status_code=413 if cl > max_bytes else 400)
+
+        chunks: list[bytes] = []
+        total = 0
+
+        async def _consume() -> bytes:
+            nonlocal total
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise OverflowError("Request body exceeds max_request_bytes")
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        try:
+            raw_bytes = await asyncio.wait_for(_consume(), timeout=self.config.scheduler.body_read_timeout_s)
+        except OverflowError:
+            return None, JSONResponse({"error": {"message": "Request body too large", "type": "invalid_request_error"}}, status_code=413)
+        except asyncio.TimeoutError:
+            return None, JSONResponse({"error": {"message": "Timed out reading request body", "type": "timeout_error"}}, status_code=408)
+
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            return None, JSONResponse({"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}}, status_code=400)
+        if not isinstance(parsed, dict):
+            return None, JSONResponse({"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}}, status_code=400)
+        return parsed, None
+
+    @staticmethod
+    def _validate_endpoint_payload(endpoint_suffix: str, body: dict[str, Any]) -> str | None:
+        if endpoint_suffix == "/chat/completions":
+            if not isinstance(body.get("messages"), list) or not body["messages"]:
+                return "'messages' must be a non-empty list"
+        elif endpoint_suffix == "/completions":
+            if "prompt" not in body:
+                return "'prompt' is required"
+        elif endpoint_suffix == "/embeddings":
+            if "input" not in body:
+                return "'input' is required"
+        return None
+
     async def handle_openai_post(
         self,
         request: Request,
         endpoint_suffix: str,
         lane_name: str | None = None,
     ) -> Response:
-        if not self.check_auth(request):
+        # Resolve lane early for per-lane auth enforcement before buffering body
+        path_lane_obj: LaneConfig | None = None
+        if lane_name is not None:
+            lname = lane_name.strip()
+            if not SAFE_TOKEN_RE.match(lname) or lname not in self.config.lanes:
+                if not self.check_auth(request):
+                    return JSONResponse({"error": {"message": "Unauthorized", "type": "auth_error"}}, status_code=401)
+                return JSONResponse(
+                    {"error": {"message": f"Unknown lane '{lname[:32]}'", "type": "invalid_request_error", "code": "unknown_lane"}},
+                    status_code=404,
+                )
+            path_lane_obj = self.config.lanes[lname]
+
+        if not self.check_auth(request, lane=path_lane_obj):
             return JSONResponse({"error": {"message": "Unauthorized", "type": "auth_error"}}, status_code=401)
 
-        try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse({"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}}, status_code=400)
-
-        if not isinstance(body, dict):
-            return JSONResponse({"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}}, status_code=400)
+        body, err_resp = await self._read_bounded_json(request)
+        if err_resp is not None or body is None:
+            return err_resp  # type: ignore[return-value]
 
         req_model = str(body.get("model") or "").strip()
-        lane, workload, priority, sub_priority, cap, policy_err = self.resolve_lane_and_capability(
+        lane, workload, priority, sub_priority, cap, policy_code, policy_err = self.resolve_lane_and_capability(
             lane_name=lane_name,
             headers=request.headers,
             requested_model=req_model,
@@ -1021,17 +1304,17 @@ class InferenceQoSRouter:
                 {
                     "error": {
                         "message": policy_err,
-                        "type": "permission_error",
-                        "code": "capability_not_allowed_on_lane",
+                        "type": "permission_error" if policy_code == 403 else "invalid_request_error",
+                        "code": "capability_not_allowed_on_lane" if policy_code == 403 else "unknown_lane",
                     }
                 },
-                status_code=403,
+                status_code=policy_code or 403,
             )
         if cap is None:
             return JSONResponse(
                 {
                     "error": {
-                        "message": f"Unknown model/capability '{req_model}'. Check /v1/capabilities.",
+                        "message": f"Unknown model/capability '{req_model[:64]}'. Check /v1/capabilities.",
                         "type": "invalid_request_error",
                         "code": "model_not_found",
                     }
@@ -1039,12 +1322,19 @@ class InferenceQoSRouter:
                 status_code=404,
             )
 
+        val_err = self._validate_endpoint_payload(endpoint_suffix, body)
+        if val_err is not None:
+            return JSONResponse(
+                {"error": {"message": val_err, "type": "invalid_request_error"}},
+                status_code=400,
+            )
+
         routes = self.select_routes(cap)
         if not routes:
             return JSONResponse(
                 {
                     "error": {
-                        "message": f"No eligible enabled backend available for capability '{cap.name}'",
+                        "message": f"No eligible healthy backend available for capability '{cap.name}'",
                         "type": "service_unavailable",
                         "code": "no_backend",
                     }
@@ -1052,20 +1342,26 @@ class InferenceQoSRouter:
                 status_code=503,
             )
 
+        # Deadline parsing: malformed values fall back to lane default; strictly clamped to lane/global ceiling
         raw_dl = self._get_prefixed_header(request.headers, "Deadline-Ms")
         deadline_ms: int | None = None
         if raw_dl:
             try:
-                deadline_ms = max(50, int(raw_dl))
+                parsed_dl = int(raw_dl)
+                if parsed_dl > 0:
+                    deadline_ms = max(50, min(parsed_dl, self.config.scheduler.max_deadline_ms))
             except ValueError:
                 deadline_ms = None
-        elif lane and lane.default_deadline_ms:
+        if deadline_ms is None and lane and lane.default_deadline_ms:
             deadline_ms = lane.default_deadline_ms
+        if deadline_ms is not None and lane and lane.max_deadline_ms:
+            deadline_ms = min(deadline_ms, lane.max_deadline_ms)
         deadline_mono = (time.monotonic() + (deadline_ms / 1000.0)) if deadline_ms else None
 
-        raw_supersede = (request.headers.get("x-supersede-key") or "").strip()
-        supersede_key = raw_supersede if (lane is not None and lane.supersede_enabled) else ""
-        prefix_key = self._get_prefixed_header(request.headers, "Prefix-Key")
+        # Only honor X-Supersede-Key on explicit path-scoped lanes with supersede_enabled=True
+        raw_supersede = _sanitize_token(request.headers.get("x-supersede-key"))
+        supersede_key = raw_supersede if (path_lane_obj is not None and path_lane_obj.supersede_enabled) else ""
+        prefix_key = _sanitize_token(self._get_prefixed_header(request.headers, "Prefix-Key"))
 
         entry = RequestEntry(
             priority=priority,
@@ -1079,11 +1375,16 @@ class InferenceQoSRouter:
         self._register_supersede(entry)
         self._record_event(priority=priority, workload=workload, capability=cap.name, started=True)
 
-        base_payload = dict(body)
+        # Strip privileged proxy override keys, apply default_params, then unconditionally apply enforced_params
+        base_payload = {k: v for k, v in body.items() if k not in BLOCKED_PROXY_BODY_KEYS}
         for pk, pv in cap.default_params.items():
             base_payload.setdefault(pk, pv)
+        for pk, pv in cap.enforced_params.items():
+            base_payload[pk] = pv
 
-        is_stream = bool(base_payload.get("stream", False)) and endpoint_suffix == "/chat/completions"
+        is_stream = bool(base_payload.get("stream", False)) and endpoint_suffix in ("/chat/completions", "/completions")
+        if not is_stream and "stream" in base_payload:
+            base_payload["stream"] = False
         req_start_mono = time.monotonic()
         handed_off = False
 
@@ -1093,6 +1394,10 @@ class InferenceQoSRouter:
 
         try:
             for rt, sched in routes:
+                allowed, is_probe = sched.breaker.try_enter()
+                if not allowed:
+                    continue
+
                 if attempt_idx > 0:
                     self._record_event(
                         priority=priority,
@@ -1104,14 +1409,51 @@ class InferenceQoSRouter:
                 attempt_idx += 1
 
                 if entry.superseded:
+                    if is_probe:
+                        sched.breaker.finish_probe_neutral()
                     raise SupersededError("Request superseded")
                 rem_s = entry.remaining_s()
                 if rem_s is not None and rem_s <= 0.0:
+                    if is_probe:
+                        sched.breaker.finish_probe_neutral()
                     raise DeadlineExceededError("Deadline expired before route attempt")
 
-                queue_ms = await sched.acquire(entry)
-                slot_handed_off = False
                 try:
+                    queue_ms = await sched.acquire(entry)
+                except QueueFullError:
+                    if is_probe:
+                        sched.breaker.finish_probe_neutral()
+                    self._record_event(
+                        priority=priority,
+                        workload=workload,
+                        capability=cap.name,
+                        backend=rt.backend,
+                        queue_rejected=True,
+                        total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
+                    )
+                    last_err_status = 429
+                    last_err_msg = f"Queue full on '{rt.backend}'"
+                    continue
+                except RouteRevokedError:
+                    if is_probe:
+                        sched.breaker.finish_probe_neutral()
+                    last_err_status = 503
+                    last_err_msg = f"Backend '{rt.backend}' revoked during reload"
+                    continue
+                except (SupersededError, DeadlineExceededError):
+                    if is_probe:
+                        sched.breaker.finish_probe_neutral()
+                    raise
+
+                slot_handed_off = False
+                slot_executed = False
+                probe_resolved = False
+                try:
+                    # Re-check backend eligibility after waiting in queue (in case config reloaded)
+                    if not self._route_eligible(cap, sched.backend):
+                        last_err_status = 503
+                        last_err_msg = f"Backend '{rt.backend}' no longer eligible"
+                        continue
                     if entry.superseded:
                         raise SupersededError("Request superseded after queue")
                     rem_s = entry.remaining_s()
@@ -1125,13 +1467,17 @@ class InferenceQoSRouter:
                     up_key = sched.backend.resolve_api_key()
                     if up_key:
                         up_headers["Authorization"] = f"Bearer {up_key}"
-                    if prefix_key:
-                        up_headers[self._hdr_name("Prefix-Key")] = prefix_key
-                    up_headers[self._hdr_name("Priority")] = PRIORITY_LABELS[priority]
-                    up_headers[self._hdr_name("Workload")] = workload
+                    # Only forward internal prefix/workload metadata to local backends
+                    if sched.backend.local:
+                        if prefix_key:
+                            up_headers[self._hdr_name("Prefix-Key")] = prefix_key
+                        up_headers[self._hdr_name("Priority")] = PRIORITY_LABELS[priority]
+                        up_headers[self._hdr_name("Workload")] = workload
 
                     route_timeout = rt.timeout_s if rt.timeout_s is not None else self.config.scheduler.default_timeout_s
-                    eff_timeout = min(route_timeout, max(0.05, rem_s)) if rem_s is not None else route_timeout
+                    caller_clamped = rem_s is not None and rem_s < route_timeout
+                    eff_timeout = max(0.05, rem_s) if caller_clamped and rem_s is not None else route_timeout
+                    slot_executed = True
 
                     if not is_stream:
                         up_t0 = time.monotonic()
@@ -1142,6 +1488,12 @@ class InferenceQoSRouter:
                         try:
                             r = await call_task
                         except asyncio.CancelledError:
+                            call_task.cancel()
+                            with anyio.CancelScope(shield=True):
+                                try:
+                                    await call_task
+                                except BaseException:
+                                    pass
                             if entry.superseded:
                                 raise SupersededError("Superseded while awaiting upstream")
                             raise
@@ -1152,8 +1504,17 @@ class InferenceQoSRouter:
                         ttft_ms = round((time.monotonic() - up_t0) * 1000.0, 2)
                         total_ms = round((time.monotonic() - req_start_mono) * 1000.0, 2)
 
+                        if r.status_code == 429:
+                            probe_resolved = True
+                            if is_probe:
+                                sched.breaker.finish_probe_neutral()
+                            last_err_status = 429
+                            last_err_msg = "HTTP 429"
+                            continue
+
                         if r.status_code >= 500:
                             sched.breaker.record_failure(f"HTTP {r.status_code}")
+                            probe_resolved = True
                             last_err_status = r.status_code
                             last_err_msg = f"HTTP {r.status_code}"
                             log.warning(
@@ -1163,6 +1524,7 @@ class InferenceQoSRouter:
                             continue
 
                         sched.breaker.record_success()
+                        probe_resolved = True
                         if sched.backend.slo_ttft_ms > 0 and ttft_ms > sched.backend.slo_ttft_ms and priority <= 1:
                             sched.breaker.record_slo_breach()
 
@@ -1198,7 +1560,7 @@ class InferenceQoSRouter:
                         )
                         if data is not None:
                             return JSONResponse(status_code=r.status_code, content=data, headers=resp_headers)
-                        return PlainTextResponse(status_code=r.status_code, content=r.text, headers=resp_headers)
+                        return PlainTextResponse(status_code=r.status_code, content=r.text[:MAX_ERROR_READ_BYTES], headers=resp_headers)
 
                     # Streaming SSE path
                     up_t0 = time.monotonic()
@@ -1210,6 +1572,14 @@ class InferenceQoSRouter:
                     try:
                         r = await send_task
                     except asyncio.CancelledError:
+                        send_task.cancel()
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                maybe_r = await send_task
+                                if isinstance(maybe_r, httpx.Response):
+                                    await maybe_r.aclose()
+                            except BaseException:
+                                pass
                         if entry.superseded:
                             raise SupersededError("Superseded while connecting upstream")
                         raise
@@ -1217,18 +1587,36 @@ class InferenceQoSRouter:
                         if entry.inflight_task is send_task:
                             entry.inflight_task = None
 
+                    if r.status_code == 429:
+                        await r.aclose()
+                        probe_resolved = True
+                        if is_probe:
+                            sched.breaker.finish_probe_neutral()
+                        last_err_status = 429
+                        last_err_msg = "HTTP 429"
+                        continue
+
                     if r.status_code >= 500:
-                        await r.aread()
                         await r.aclose()
                         sched.breaker.record_failure(f"HTTP {r.status_code}")
+                        probe_resolved = True
                         last_err_status = r.status_code
                         last_err_msg = f"HTTP {r.status_code}"
                         continue
 
                     if r.status_code >= 400:
-                        raw_err = await r.aread()
+                        err_chunks: list[bytes] = []
+                        err_len = 0
+                        async for c in r.aiter_bytes():
+                            take = c[: max(0, MAX_ERROR_READ_BYTES - err_len)]
+                            if take:
+                                err_chunks.append(take)
+                                err_len += len(take)
+                            if err_len >= MAX_ERROR_READ_BYTES:
+                                break
                         await r.aclose()
                         sched.breaker.record_success()
+                        probe_resolved = True
                         self._record_event(
                             priority=priority,
                             workload=workload,
@@ -1240,7 +1628,7 @@ class InferenceQoSRouter:
                         )
                         return PlainTextResponse(
                             status_code=r.status_code,
-                            content=raw_err.decode("utf-8", errors="replace"),
+                            content=b"".join(err_chunks).decode("utf-8", errors="replace"),
                             headers=self._build_response_headers(
                                 backend=rt.backend,
                                 resolved_model=rt.model,
@@ -1253,27 +1641,70 @@ class InferenceQoSRouter:
                         )
 
                     sched.breaker.record_success()
+                    probe_resolved = True
                     slot_handed_off = True
                     handed_off = True
 
+                    stream_state: dict[str, Any] = {
+                        "cleaned": False,
+                        "first_chunk_ms": None,
+                        "usage_seen": None,
+                        "completed_ok": False,
+                        "superseded_mid": False,
+                        "deadline_mid": False,
+                        "upstream_err": False,
+                    }
+                    max_stream_deadline = time.monotonic() + self.config.scheduler.max_stream_duration_s
+
+                    async def _cleanup_stream() -> None:
+                        if stream_state["cleaned"]:
+                            return
+                        stream_state["cleaned"] = True
+                        # Release scheduler slot & supersede registry synchronously FIRST so cancellation can never leak them!
+                        sched.release(priority, executed=True)
+                        self._unregister_supersede(entry)
+                        try:
+                            await r.aclose()
+                        except Exception:
+                            pass
+                        self._record_event(
+                            priority=priority,
+                            workload=workload,
+                            capability=cap.name,
+                            backend=rt.backend,
+                            completed=stream_state["completed_ok"],
+                            superseded=stream_state["superseded_mid"],
+                            deadline_expired=stream_state["deadline_mid"],
+                            error=(
+                                stream_state["upstream_err"]
+                                or (
+                                    not stream_state["completed_ok"]
+                                    and not stream_state["superseded_mid"]
+                                    and not stream_state["deadline_mid"]
+                                )
+                            ),
+                            queue_ms=queue_ms,
+                            ttft_ms=stream_state["first_chunk_ms"],
+                            total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
+                            usage=stream_state["usage_seen"],
+                        )
+
                     async def _stream_body():
-                        first_chunk_ms: float | None = None
-                        usage_seen: dict[str, Any] | None = None
                         buf = ""
-                        completed_ok = False
-                        superseded_mid = False
-                        deadline_mid = False
                         aiter = r.aiter_bytes()
                         try:
                             while True:
                                 if entry.superseded:
-                                    superseded_mid = True
+                                    stream_state["superseded_mid"] = True
                                     break
                                 if await request.is_disconnected():
                                     break
-                                rem_now = entry.remaining_s()
-                                if rem_now is not None and rem_now <= 0.0:
-                                    deadline_mid = True
+                                now_m = time.monotonic()
+                                rem_stream = max_stream_deadline - now_m
+                                rem_caller = entry.remaining_s()
+                                eff_rem = min(rem_stream, rem_caller) if rem_caller is not None else rem_stream
+                                if eff_rem <= 0.0:
+                                    stream_state["deadline_mid"] = True
                                     break
 
                                 next_chunk_task = asyncio.create_task(aiter.__anext__())
@@ -1281,22 +1712,24 @@ class InferenceQoSRouter:
                                 try:
                                     done, pending = await asyncio.wait(
                                         {next_chunk_task, cancel_wait_task},
-                                        timeout=rem_now if rem_now is not None else None,
+                                        timeout=eff_rem,
                                         return_when=asyncio.FIRST_COMPLETED,
                                     )
                                     for p in pending:
                                         p.cancel()
+                                    if pending:
+                                        await asyncio.gather(*pending, return_exceptions=True)
                                     if not done:
-                                        deadline_mid = True
+                                        stream_state["deadline_mid"] = True
                                         break
                                     if cancel_wait_task in done and entry.superseded:
-                                        superseded_mid = True
+                                        stream_state["superseded_mid"] = True
                                         break
                                     if next_chunk_task in done:
                                         try:
                                             chunk = next_chunk_task.result()
                                         except StopAsyncIteration:
-                                            completed_ok = True
+                                            stream_state["completed_ok"] = True
                                             break
                                     else:
                                         continue
@@ -1305,17 +1738,20 @@ class InferenceQoSRouter:
                                         if not t.done():
                                             t.cancel()
 
-                                if first_chunk_ms is None and chunk:
-                                    first_chunk_ms = round((time.monotonic() - up_t0) * 1000.0, 2)
+                                if stream_state["first_chunk_ms"] is None and chunk:
+                                    fc_ms = round((time.monotonic() - up_t0) * 1000.0, 2)
+                                    stream_state["first_chunk_ms"] = fc_ms
                                     if (
                                         sched.backend.slo_ttft_ms > 0
-                                        and first_chunk_ms > sched.backend.slo_ttft_ms
+                                        and fc_ms > sched.backend.slo_ttft_ms
                                         and priority <= 1
                                     ):
                                         sched.breaker.record_slo_breach()
 
                                 yield chunk
                                 buf += chunk.decode("utf-8", errors="ignore")
+                                if len(buf) > MAX_SSE_LINE_BUF_BYTES:
+                                    buf = buf[-MAX_SSE_LINE_BUF_BYTES:]
                                 while "\n" in buf:
                                     line, buf = buf.split("\n", 1)
                                     line = line.strip()
@@ -1323,29 +1759,18 @@ class InferenceQoSRouter:
                                         try:
                                             obj = json.loads(line[6:])
                                             if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
-                                                usage_seen = obj["usage"]
+                                                stream_state["usage_seen"] = obj["usage"]
                                         except Exception:
                                             pass
-                        except (asyncio.CancelledError, httpx.HTTPError):
+                        except httpx.HTTPError as exc:
+                            stream_state["upstream_err"] = True
+                            if not entry.superseded:
+                                sched.breaker.record_failure(type(exc).__name__)
+                        except asyncio.CancelledError:
                             pass
                         finally:
-                            await r.aclose()
-                            sched.release(priority)
-                            self._unregister_supersede(entry)
-                            self._record_event(
-                                priority=priority,
-                                workload=workload,
-                                capability=cap.name,
-                                backend=rt.backend,
-                                completed=completed_ok,
-                                superseded=superseded_mid,
-                                deadline_expired=deadline_mid,
-                                error=(not completed_ok and not superseded_mid and not deadline_mid),
-                                queue_ms=queue_ms,
-                                ttft_ms=first_chunk_ms,
-                                total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
-                                usage=usage_seen,
-                            )
+                            with anyio.CancelScope(shield=True):
+                                await _cleanup_stream()
 
                     stream_hdrs = self._build_response_headers(
                         backend=rt.backend,
@@ -1357,24 +1782,60 @@ class InferenceQoSRouter:
                         is_local=sched.backend.local,
                     )
                     stream_hdrs["Cache-Control"] = "no-cache"
-                    return StreamingResponse(
+                    return _GuardedStreamingResponse(
                         _stream_body(),
                         status_code=r.status_code,
                         media_type="text/event-stream",
                         headers=stream_hdrs,
+                        on_cleanup=_cleanup_stream,
                     )
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                except httpx.LocalProtocolError as exc:
+                    # Never let client-induced local protocol error poison backend circuit breakers
+                    if is_probe and not probe_resolved:
+                        sched.breaker.finish_probe_neutral()
+                        probe_resolved = True
+                    self._record_event(
+                        priority=priority,
+                        workload=workload,
+                        capability=cap.name,
+                        error=True,
+                        total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
+                    )
+                    return JSONResponse(
+                        {"error": {"message": f"Invalid protocol request: {type(exc).__name__}", "type": "invalid_request_error"}},
+                        status_code=400,
+                    )
+                except httpx.TimeoutException as exc:
+                    # Distinguish caller-clamped tight deadline from genuine backend route timeout!
+                    if caller_clamped:
+                        if is_probe and not probe_resolved:
+                            sched.breaker.finish_probe_neutral()
+                            probe_resolved = True
+                        raise DeadlineExceededError("Caller deadline expired during upstream call")
                     sched.breaker.record_failure(type(exc).__name__)
-                    last_err_status = 504 if isinstance(exc, httpx.TimeoutException) else 502
+                    probe_resolved = True
+                    last_err_status = 504
                     last_err_msg = type(exc).__name__
                     log.warning(
-                        "Upstream %s transport/timeout error (%s) for capability=%s (attempt %d/%d)",
+                        "Upstream %s timeout (%s) for capability=%s (attempt %d/%d)",
+                        rt.backend, type(exc).__name__, cap.name, attempt_idx, len(routes),
+                    )
+                    continue
+                except httpx.TransportError as exc:
+                    sched.breaker.record_failure(type(exc).__name__)
+                    probe_resolved = True
+                    last_err_status = 502
+                    last_err_msg = type(exc).__name__
+                    log.warning(
+                        "Upstream %s transport error (%s) for capability=%s (attempt %d/%d)",
                         rt.backend, type(exc).__name__, cap.name, attempt_idx, len(routes),
                     )
                     continue
                 finally:
                     if not slot_handed_off:
-                        sched.release(priority)
+                        if is_probe and not probe_resolved:
+                            sched.breaker.finish_probe_neutral()
+                        sched.release(priority, executed=slot_executed)
 
             self._record_event(
                 priority=priority,
@@ -1383,15 +1844,17 @@ class InferenceQoSRouter:
                 error=True,
                 total_ms=round((time.monotonic() - req_start_mono) * 1000.0, 2),
             )
+            extra_hdrs = {"Retry-After": "1"} if last_err_status == 429 else None
             return JSONResponse(
                 {
                     "error": {
-                        "message": f"All backends failed for capability '{cap.name}': {last_err_msg}",
+                        "message": f"All backends unavailable for capability '{cap.name}': {last_err_msg}",
                         "type": "upstream_error",
                         "code": "all_routes_failed",
                     }
                 },
                 status_code=last_err_status,
+                headers=extra_hdrs,
             )
 
         except SupersededError:
@@ -1405,7 +1868,7 @@ class InferenceQoSRouter:
             return JSONResponse(
                 {
                     "error": {
-                        "message": f"Request superseded by newer request on key '{supersede_key}'",
+                        "message": "Request superseded by newer request",
                         "type": "superseded",
                         "code": "superseded",
                     }
@@ -1437,20 +1900,15 @@ class InferenceQoSRouter:
 
 def create_app(router: InferenceQoSRouter) -> Starlette:
     async def health(_request: Request) -> JSONResponse:
-        enabled = [k for k, b in router.config.backends.items() if b.enabled]
-        return JSONResponse({
-            "status": "ok",
-            "service": "llm-qos-router",
-            "enabled_backends": enabled,
-            "capabilities_count": len(router.config.capabilities),
-            "uptime_s": round(time.time() - router.started_at, 1),
-        })
+        return JSONResponse({"status": "ok"})
 
     async def list_models(request: Request) -> JSONResponse:
-        if not router.check_auth(request):
+        lane_param = request.path_params.get("lane")
+        lane_obj = router.config.lanes.get(lane_param.strip()) if lane_param else None
+        if not router.check_auth(request, lane=lane_obj):
             return JSONResponse({"error": {"message": "Unauthorized", "type": "auth_error"}}, status_code=401)
-        lane = request.path_params.get("lane")
-        return JSONResponse(router.list_models_payload(lane_name=lane))
+        status, payload = router.list_models_payload(lane_name=lane_param)
+        return JSONResponse(payload, status_code=status)
 
     async def chat_completions(request: Request) -> Response:
         lane = request.path_params.get("lane")
@@ -1470,18 +1928,23 @@ def create_app(router: InferenceQoSRouter) -> Starlette:
         return JSONResponse(router.capabilities_payload())
 
     async def admin_metrics(request: Request) -> JSONResponse:
-        if not router.check_admin_auth(request):
-            return JSONResponse({"error": {"message": "Unauthorized", "type": "auth_error"}}, status_code=401)
+        ok, status = router.check_admin_auth(request)
+        if not ok:
+            msg = "Admin endpoints disabled (ROUTER_ADMIN_KEY unset)" if status == 503 else "Unauthorized"
+            return JSONResponse({"error": {"message": msg, "type": "auth_error"}}, status_code=status)
         return JSONResponse(router.metrics_payload())
 
     async def admin_reload(request: Request) -> JSONResponse:
-        if not router.check_admin_auth(request):
-            return JSONResponse({"error": {"message": "Unauthorized", "type": "auth_error"}}, status_code=401)
+        ok, status = router.check_admin_auth(request)
+        if not ok:
+            msg = "Admin endpoints disabled (ROUTER_ADMIN_KEY unset)" if status == 503 else "Unauthorized"
+            return JSONResponse({"error": {"message": msg, "type": "auth_error"}}, status_code=status)
         try:
-            res = router.reload_from_disk()
+            res = await asyncio.to_thread(router.reload_from_disk)
             return JSONResponse(res)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            log.error("Config reload failed: %s", exc)
+            return JSONResponse({"error": "Config reload failed; check server logs"}, status_code=400)
 
     routes = [
         Route("/health", health, methods=["GET"]),
@@ -1510,14 +1973,32 @@ def build_default_app() -> Starlette:
     cfg = RouterConfig.load_file(DEFAULT_CONFIG_PATH)
     api_key = os.environ.get("ROUTER_API_KEY", "").strip()
     admin_key = os.environ.get("ROUTER_ADMIN_KEY", "").strip()
-    router = InferenceQoSRouter(cfg, config_path=DEFAULT_CONFIG_PATH, api_key=api_key, admin_api_key=admin_key)
+    allow_insecure = os.environ.get("ROUTER_ALLOW_INSECURE_NO_AUTH", "0").strip() == "1"
+    if not api_key and not allow_insecure:
+        raise RuntimeError(
+            "ROUTER_API_KEY must be set (or explicitly set ROUTER_ALLOW_INSECURE_NO_AUTH=1 for local dev)"
+        )
+    router = InferenceQoSRouter(
+        cfg,
+        config_path=DEFAULT_CONFIG_PATH,
+        api_key=api_key,
+        admin_api_key=admin_key,
+        allow_unauthenticated=allow_insecure,
+    )
     return create_app(router)
 
 
 def main() -> None:
     app = build_default_app()
-    log.info("Starting llm-qos-router on %s:%s (config=%s)", ROUTER_HOST, ROUTER_PORT, DEFAULT_CONFIG_PATH)
-    uvicorn.run(app, host=ROUTER_HOST, port=ROUTER_PORT, log_level="warning")
+    log.info("Starting llm-qos-router on %s:%s", ROUTER_HOST, ROUTER_PORT)
+    uvicorn.run(
+        app,
+        host=ROUTER_HOST,
+        port=ROUTER_PORT,
+        log_level="warning",
+        limit_concurrency=int(os.environ.get("ROUTER_LIMIT_CONCURRENCY", "256")),
+        timeout_keep_alive=int(os.environ.get("ROUTER_KEEPALIVE_TIMEOUT", "15")),
+    )
 
 
 if __name__ == "__main__":

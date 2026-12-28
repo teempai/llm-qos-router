@@ -13,20 +13,21 @@ When multiple workloads share finite inference hardware—such as interactive ch
   - `P3` (**Batch**): Strictly opportunistic offline work.
 - **Authoritative Path-Scoped Lanes (`/lanes/{lane}/v1/...`)**
   - Clients that cannot set custom HTTP headers simply point their OpenAI base URL to `/lanes/interactive/v1` or `/lanes/background/v1`.
-  - Lanes enforce **priority floors** (headers can only demote, never escalate above the lane's priority) and optional **`allowed_capabilities`** allowlists.
-  - Chat lanes with `expose_chat_only: true` keep `/models` clean for end-user UIs while internal capabilities remain available on `/v1/capabilities`.
+  - Lanes enforce **priority floors** (headers can only demote, never escalate above the lane's priority), **fail-closed `allowed_capabilities`** allowlists, and optional **per-lane API keys** (`api_key_env`).
+  - Unscoped `/v1/*` endpoints cannot spoof `P0` lanes or invoke `P0` capabilities; unknown `/lanes/{unknown}/v1/...` paths return `404`.
 - **Latest-Wins Superseding (`X-Supersede-Key`)**
-  - On lanes with `supersede_enabled: true`, arriving with a newer request on the same `X-Supersede-Key` immediately cancels any older queued **or in-flight** request (closing the upstream connection and returning HTTP `409 Conflict` to the stale caller).
+  - On explicit path-scoped lanes with `supersede_enabled: true`, arriving with a newer request on the same `X-Supersede-Key` immediately cancels any older queued **or in-flight** request (closing the upstream connection and returning HTTP `409 Conflict` to the stale caller).
 - **End-to-End Deadline Enforcement (`X-QoS-Deadline-Ms`)**
-  - Drops expired requests in queue (`504 Gateway Timeout`) and clamps upstream read timeouts to the remaining deadline budget.
-- **Tag-Gated Capability Routing, Ordered Failover & Circuit Breakers**
+  - Drops expired requests in queue (`504 Gateway Timeout`), clamps upstream timeouts to remaining budget, and isolates tight caller deadlines so they never poison backend circuit breakers.
+- **Tag-Gated Capability Routing, Enforced Params, Failover & Half-Open Circuit Breakers**
   - Map logical capability names (`chat-default`, `fast-control`, `worker-default`, `embeddings`) to ordered backend routes.
   - Enforce backend policy via generic `tags` / `require_tags` (for example `["local"]`, `["zero_retention"]`, `["low_latency"]`, `["vision"]`).
-  - Automatic circuit breakers skip degraded backends and recover after cooldown.
+  - Lock critical parameters via `enforced_params` (e.g. `temperature: 0`) and automatically strip unsafe proxy-override body keys (`extra_body`, `provider`, `api_base`, etc.).
+  - Three-state circuit breakers (`closed` → `open` → single-probe `half_open`) handle `5xx`, `429`, and transport/stream failures cleanly.
 - **Streaming SSE + Live Telemetry + Hot Reload**
-  - Full SSE pass-through with instant upstream cancellation on client disconnect.
-  - `GET /admin/metrics` exposes p50/p95 queue wait, TTFT, total latency, token/cache-hit ratios, failovers, and circuit states by priority, workload, capability, and backend.
-  - `POST /admin/reload` reloads `router.json` with zero downtime.
+  - Full SSE pass-through with shielded, guaranteed concurrency-slot and upstream-socket cleanup on client disconnect.
+  - `GET /admin/metrics` exposes bounded-cardinality p50/p95 queue wait, TTFT, total latency, token/cache-hit ratios, failovers, and circuit states by priority, workload, capability, and backend.
+  - `POST /admin/reload` reloads `router.json` with zero downtime (requires explicit `ROUTER_ADMIN_KEY`; disabled if unset).
 
 ## Architecture
 
@@ -55,23 +56,27 @@ cp router.example.json router.json
 
 export ROUTER_CONFIG_PATH=./router.json
 export ROUTER_API_KEY="change-me"
-export ROUTER_ADMIN_KEY="change-me-admin"   # optional; defaults to ROUTER_API_KEY
+export ROUTER_ADMIN_KEY="change-me-admin"   # required to enable /admin/*
 llm-qos-router
 ```
+
+Auth is **fail-closed** by default (the router refuses to start without `ROUTER_API_KEY` unless `ROUTER_ALLOW_INSECURE_NO_AUTH=1` is set explicitly for local development), and `/admin/*` endpoints stay disabled (`503`) unless a distinct `ROUTER_ADMIN_KEY` is configured.
 
 ### Docker / Podman
 
 ```bash
 docker build -t llm-qos-router:latest .
+# Create a 0600 env file with ROUTER_API_KEY, ROUTER_ADMIN_KEY, and backend keys
 docker run -d \
   --name llm-qos-router \
   --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --cap-drop=ALL \
   --security-opt=no-new-privileges:true \
   -p 127.0.0.1:4000:4000 \
+  --env-file ./router.env \
   -v "$PWD/router.json:/app/router.json:ro" \
   -e ROUTER_CONFIG_PATH=/app/router.json \
-  -e ROUTER_API_KEY="change-me" \
   llm-qos-router:latest
 ```
 
@@ -81,9 +86,9 @@ docker run -d \
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `GET` | `/health` | Public | Liveness, enabled backends, capability count |
-| `GET` | `/v1/models` | Client | All eligible capabilities |
-| `GET` | `/lanes/{lane}/v1/models` | Client | Lane-filtered model list (`expose_chat_only` / `allowed_capabilities`) |
+| `GET` | `/health` | Public | Minimal liveness (`{"status": "ok"}`) |
+| `GET` | `/v1/models` | Client | Non-P0 eligible capabilities |
+| `GET` | `/lanes/{lane}/v1/models` | Client / Lane | Lane-filtered model list (`expose_chat_only` / `allowed_capabilities`) |
 | `POST` | `/v1/chat/completions` | Client | Chat completions (also `/lanes/{lane}/v1/chat/completions`) |
 | `POST` | `/v1/completions` | Client | Legacy completions (also `/lanes/{lane}/v1/completions`) |
 | `POST` | `/v1/embeddings` | Client | Embeddings (also `/lanes/{lane}/v1/embeddings`) |
@@ -95,12 +100,12 @@ docker run -d \
 
 The header prefix defaults to `X-QoS` and can be customized via `"header_prefix"` in `router.json`.
 
-- **Request headers:** `X-QoS-Priority` (`P0`–`P3`), `X-QoS-Workload`, `X-QoS-Capability`, `X-QoS-Deadline-Ms`, `X-QoS-Prefix-Key`, `X-Supersede-Key` (honored only on lanes with `supersede_enabled: true`).
+- **Request headers:** `X-QoS-Priority` (`P0`–`P3`), `X-QoS-Workload`, `X-QoS-Capability`, `X-QoS-Deadline-Ms`, `X-QoS-Prefix-Key`, `X-Supersede-Key` (honored only on path-scoped lanes with `supersede_enabled: true`).
 - **Response headers:** `X-QoS-Backend`, `X-QoS-Resolved-Model`, `X-QoS-Capability`, `X-QoS-Priority`, `X-QoS-Workload`, `X-QoS-Queue-Ms`, `X-QoS-TTFT-Ms`, `X-QoS-Local` (`1` or `0`).
 
 ## Configuration
 
-See [`router.example.json`](router.example.json) for a complete annotated example. Backend credentials are referenced strictly by environment variable name (`api_key_env`) so secrets never live in `router.json`.
+See [`router.example.json`](router.example.json) for a complete example. Backend credentials are referenced strictly by environment variable name (`api_key_env`); `RouterConfig.load_file()` rejects inline plaintext `api_key` values so secrets never live in `router.json`.
 
 ## Running Tests
 

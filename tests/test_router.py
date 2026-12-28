@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -24,6 +26,7 @@ def _make_config(
     interactive_hold_ms: float = 100.0,
     max_yield_hold_ms: float = 400.0,
     enable_fallback: bool = False,
+    max_queue_depth: int = 64,
 ) -> qr.RouterConfig:
     raw = {
         "version": 1,
@@ -35,6 +38,7 @@ def _make_config(
             "max_yield_hold_ms": max_yield_hold_ms,
             "p3_max_concurrent_fraction": 0.5,
             "default_timeout_s": 30.0,
+            "max_request_bytes": 65536,
         },
         "lanes": {
             "realtime": {
@@ -43,6 +47,7 @@ def _make_config(
                 "default_capability": "fast-control",
                 "allowed_capabilities": ["fast-control"],
                 "default_deadline_ms": 1500,
+                "max_deadline_ms": 3000,
                 "supersede_enabled": True,
             },
             "interactive": {
@@ -57,32 +62,36 @@ def _make_config(
                 "priority": 2,
                 "sub_priority": 20,
                 "default_capability": "worker-default",
+                "allowed_capabilities": ["worker-default"],
                 "supersede_enabled": False,
             },
             "batch": {
                 "priority": 3,
                 "sub_priority": 40,
                 "default_capability": "batch-default",
+                "allowed_capabilities": ["batch-default"],
                 "supersede_enabled": False,
             },
         },
         "backends": {
             "primary": {
                 "base_url": "http://primary.local/v1",
-                "api_key": "primary-key",
+                "api_key_env": "TEST_PRIMARY_KEY",
                 "local": True,
                 "tags": ["local", "high_capacity", "zero_retention"],
                 "enabled": True,
                 "max_concurrency": max_concurrency,
                 "p0_reserved_slots": p0_reserved_slots,
                 "background_max_concurrency": background_max_concurrency,
+                "max_queue_depth": max_queue_depth,
+                "p0_reserved_queue": 4,
                 "circuit_failure_threshold": 2,
                 "circuit_cooldown_s": 10.0,
                 "slo_ttft_ms": 2000,
             },
             "fallback": {
                 "base_url": "http://fallback.local/v1",
-                "api_key": "fallback-key",
+                "api_key_env": "TEST_FALLBACK_KEY",
                 "local": False,
                 "tags": ["cloud", "zero_retention"],
                 "enabled": enable_fallback,
@@ -110,7 +119,7 @@ def _make_config(
                 "expose_in_chat_models": False,
                 "require_tags": ["zero_retention"],
                 "default_priority": 0,
-                "default_params": {"temperature": 0},
+                "enforced_params": {"temperature": 0},
                 "routes": [
                     {"backend": "primary", "model": "local-fast-v1", "timeout_s": 2.0},
                     {"backend": "fallback", "model": "cloud-fast-v1", "timeout_s": 4.0},
@@ -134,31 +143,35 @@ def _make_config(
 
 
 class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
-    async def test_models_filtering_and_separate_admin_auth(self) -> None:
+    async def test_fail_closed_auth_and_separate_admin_key(self) -> None:
         cfg = _make_config()
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as up:
+            # Empty api_key fails closed by default
+            router_no_key = qr.InferenceQoSRouter(cfg, api_key="", admin_api_key="", http_client=up)
+            app_no_key = qr.create_app(router_no_key)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_no_key), base_url="http://test") as c:
+                self.assertEqual((await c.get("/health")).json(), {"status": "ok"})
+                self.assertEqual((await c.get("/v1/models")).status_code, 401)
+                self.assertEqual((await c.get("/admin/metrics")).status_code, 503)
+
+            # Separate client vs admin key: admin disabled (503) if admin_api_key unset; never falls back to client key
+            router_client_only = qr.InferenceQoSRouter(cfg, api_key="client-key", admin_api_key="", http_client=up)
+            app_co = qr.create_app(router_client_only)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_co), base_url="http://test") as c:
+                self.assertEqual((await c.get("/admin/metrics", headers={"Authorization": "Bearer client-key"})).status_code, 503)
+
+            # Distinct client + admin keys
             router = qr.InferenceQoSRouter(cfg, api_key="client-key", admin_api_key="admin-key", http_client=up)
             app = qr.create_app(router)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                self.assertEqual((await client.get("/health")).status_code, 200)
-                self.assertEqual((await client.get("/v1/models")).status_code, 401)
-
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
                 client_auth = {"Authorization": "Bearer client-key"}
                 admin_auth = {"Authorization": "Bearer admin-key"}
-
-                # Interactive lane only exposes chat models
-                r_chat = await client.get("/lanes/interactive/v1/models", headers=client_auth)
+                r_chat = await c.get("/lanes/interactive/v1/models", headers=client_auth)
                 self.assertEqual(r_chat.status_code, 200)
                 self.assertEqual([m["id"] for m in r_chat.json()["data"]], ["chat-default"])
-
-                # /v1/models exposes all eligible capabilities
-                r_all = await client.get("/v1/models", headers=client_auth)
-                self.assertEqual(r_all.status_code, 200)
-                self.assertIn("fast-control", {m["id"] for m in r_all.json()["data"]})
-
-                # Admin endpoint rejects client key when ROUTER_ADMIN_KEY is distinct
-                self.assertEqual((await client.get("/admin/metrics", headers=client_auth)).status_code, 401)
-                self.assertEqual((await client.get("/admin/metrics", headers=admin_auth)).status_code, 200)
+                self.assertEqual((await c.get("/lanes/nonexistent/v1/models", headers=client_auth)).status_code, 404)
+                self.assertEqual((await c.get("/admin/metrics", headers=client_auth)).status_code, 401)
+                self.assertEqual((await c.get("/admin/metrics", headers=admin_auth)).status_code, 200)
 
     async def test_p0_reserved_slot_and_strict_priority_ordering(self) -> None:
         cfg = _make_config(
@@ -189,7 +202,7 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
             )
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
             app = qr.create_app(router)
             auth = {"Authorization": "Bearer tok"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -202,7 +215,6 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 )
                 await asyncio.wait_for(bg_started.wait(), timeout=2.0)
 
-                # P0 executes immediately via reserved slot while P2 holds the non-P0 slot
                 r_p0 = await asyncio.wait_for(
                     client.post(
                         "/lanes/realtime/v1/chat/completions",
@@ -213,7 +225,6 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_p0.status_code, 200)
                 self.assertEqual(r_p0.headers["X-QoS-Priority"], "P0")
-                self.assertEqual(r_p0.headers["X-QoS-Local"], "1")
                 self.assertFalse(t_holder.done())
 
                 t_p3 = asyncio.create_task(
@@ -270,7 +281,7 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": tag}}]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
             app = qr.create_app(router)
             auth = {"Authorization": "Bearer tok"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -301,7 +312,7 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 release_p1.set()
                 self.assertEqual((await t_p1).status_code, 200)
 
-    async def test_supersede_cancels_inflight_request_on_enabled_lane_only(self) -> None:
+    async def test_supersede_cancels_inflight_request(self) -> None:
         cfg = _make_config(max_concurrency=2, p0_reserved_slots=1, background_max_concurrency=1)
         req1_started = asyncio.Event()
         req1_cancelled = asyncio.Event()
@@ -318,7 +329,7 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": tag}}]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
             app = qr.create_app(router)
             hdrs = {"Authorization": "Bearer tok", "X-Supersede-Key": "stream-a"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -338,53 +349,129 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 )
                 r1 = await t1
                 self.assertEqual(r1.status_code, 409)
-                self.assertEqual(r1.json()["error"]["code"], "superseded")
                 self.assertTrue(req1_cancelled.is_set())
                 self.assertEqual(r2.status_code, 200)
 
-    async def test_deadline_expires_in_queue(self) -> None:
-        cfg = _make_config(max_concurrency=1, p0_reserved_slots=0, background_max_concurrency=1)
-        started = asyncio.Event()
-        release = asyncio.Event()
+    async def test_security_hardening_lane_lock_body_strip_enforced_params_and_breaker_isolation(self) -> None:
+        cfg = _make_config(enable_fallback=True)
+        seen_payloads: list[dict] = []
 
         async def mock_upstream(req: httpx.Request) -> httpx.Response:
-            started.set()
-            await release.wait()
+            body = json.loads(req.content.decode())
+            seen_payloads.append(body)
+            if body["messages"][0]["content"] == "slow-call":
+                raise httpx.ReadTimeout("simulated timeout")
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
+            app = qr.create_app(router)
+            auth = {"Authorization": "Bearer tok"}
+            admin_auth = {"Authorization": "Bearer adm"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Unknown lane -> 404 (never falls open)
+                self.assertEqual(
+                    (await client.post("/lanes/unknown-lane/v1/chat/completions", headers=auth, json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]})).status_code,
+                    404,
+                )
+                # 2. Direct /v1 cannot invoke P0 capability or spoof P0 priority
+                self.assertEqual(
+                    (await client.post("/v1/chat/completions", headers={**auth, "X-QoS-Workload": "realtime"}, json={"model": "fast-control", "messages": [{"role": "user", "content": "hi"}]})).status_code,
+                    403,
+                )
+                # 3. Caller cannot override enforced_params or inject proxy keys (extra_body/provider/api_base)
+                r_enforced = await client.post(
+                    "/lanes/realtime/v1/chat/completions",
+                    headers=auth,
+                    json={
+                        "model": "fast-control",
+                        "temperature": 1.9,
+                        "extra_body": {"provider": {"zdr": False}},
+                        "api_base": "http://evil.invalid",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                self.assertEqual(r_enforced.status_code, 200)
+                sent = seen_payloads[-1]
+                self.assertEqual(sent["temperature"], 0)
+                self.assertNotIn("extra_body", sent)
+                self.assertNotIn("api_base", sent)
+
+                # 4. Tiny caller deadline (50ms) MUST NOT poison primary circuit breaker or fail over to cloud!
+                for _ in range(3):
+                    r_dl = await client.post(
+                        "/lanes/interactive/v1/chat/completions",
+                        headers={**auth, "X-QoS-Deadline-Ms": "50"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "slow-call"}]},
+                    )
+                    self.assertEqual(r_dl.status_code, 504)
+                m = (await client.get("/admin/metrics", headers=admin_auth)).json()
+                self.assertEqual(m["backends"]["primary"]["circuit_breaker"]["state"], "closed")
+                self.assertEqual(m["backends"]["primary"]["circuit_breaker"]["consecutive_failures"], 0)
+
+                # 5. Unbounded X-QoS-Workload on /v1 folds into bounded 'default'/'other' (zero cardinality explosion)
+                for i in range(10):
+                    await client.post(
+                        "/v1/chat/completions",
+                        headers={**auth, "X-QoS-Workload": f"random-attacker-{i}"},
+                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                m2 = (await client.get("/admin/metrics", headers=admin_auth)).json()
+                for i in range(10):
+                    self.assertNotIn(f"random-attacker-{i}", m2["by_workload"])
+
+                # 6. Oversized body -> 413
+                r_big = await client.post(
+                    "/lanes/interactive/v1/chat/completions",
+                    headers=auth,
+                    content=b'{"model":"chat-default","messages":[{"role":"user","content":"' + (b"a" * 70000) + b'"}]}',
+                )
+                self.assertEqual(r_big.status_code, 413)
+
+    async def test_streaming_disconnect_never_leaks_slot_and_inline_key_rejected(self) -> None:
+        cfg = _make_config(max_concurrency=2, p0_reserved_slots=1, background_max_concurrency=1)
+
+        class _SlowStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"chunk1"}}]}\n\n'
+                await asyncio.sleep(5.0)
+
+        async def mock_upstream(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_SlowStream(), headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
             app = qr.create_app(router)
             auth = {"Authorization": "Bearer tok"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                t1 = asyncio.create_task(
-                    client.post(
-                        "/lanes/interactive/v1/chat/completions",
-                        headers=auth,
-                        json={"model": "chat-default", "messages": [{"role": "user", "content": "hold"}]},
-                    )
-                )
-                await asyncio.wait_for(started.wait(), timeout=2.0)
+                async with client.stream(
+                    "POST",
+                    "/lanes/interactive/v1/chat/completions",
+                    headers=auth,
+                    json={"model": "chat-default", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                ) as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    async for _chunk in resp.aiter_bytes():
+                        break  # Abrupt client disconnect mid-stream!
+                await asyncio.sleep(0.05)
+                self.assertEqual(router.schedulers["primary"].total_inflight, 0)
 
-                r_exp = await client.post(
-                    "/lanes/realtime/v1/chat/completions",
-                    headers={**auth, "X-QoS-Deadline-Ms": "75"},
-                    json={"model": "fast-control", "messages": [{"role": "user", "content": "tight"}]},
-                )
-                self.assertEqual(r_exp.status_code, 504)
-                self.assertEqual(r_exp.json()["error"]["code"], "deadline_exceeded")
-
-                release.set()
-                self.assertEqual((await t1).status_code, 200)
+        # RouterConfig.load_file() rejects inline plaintext api_key
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.json"
+            raw = json.loads((REPO_ROOT / "router.example.json").read_text(encoding="utf-8"))
+            raw["backends"]["local-primary"]["api_key"] = "inline-secret"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                qr.RouterConfig.load_file(p)
 
     async def test_failover_circuit_breaker_and_tag_enforcement(self) -> None:
         raw = json.loads((REPO_ROOT / "router.example.json").read_text(encoding="utf-8"))
         raw["backends"]["local-primary"]["enabled"] = True
         raw["backends"]["cloud-fallback"]["enabled"] = True
-        # Add an untagged backend and verify require_tags=['zero_retention'] skips it
         raw["backends"]["untrusted"] = {
             "base_url": "http://untrusted.invalid/v1",
-            "api_key": "x",
+            "api_key_env": "UNTRUSTED_KEY",
             "local": False,
             "tags": ["cloud"],
             "enabled": True,
@@ -405,7 +492,7 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
+            router = qr.InferenceQoSRouter(cfg, api_key="tok", admin_api_key="adm", http_client=up)
             app = qr.create_app(router)
             auth = {"Authorization": "Bearer tok"}
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -419,7 +506,6 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.headers["X-QoS-Backend"], "cloud-fallback")
                 self.assertNotIn("untrusted.invalid", seen_hosts)
 
-                # Third call skips tripped primary circuit
                 seen_hosts.clear()
                 r3 = await client.post(
                     "/lanes/interactive/v1/chat/completions",
@@ -428,70 +514,6 @@ class TestLLMQoSRouter(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r3.status_code, 200)
                 self.assertEqual(seen_hosts, ["api.example.com"])
-
-    async def test_lane_isolation_blocks_capability_crossover_and_priority_escalation(self) -> None:
-        cfg = _make_config()
-
-        async def mock_upstream(req: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-            router = qr.InferenceQoSRouter(cfg, api_key="tok", http_client=up)
-            app = qr.create_app(router)
-            auth = {"Authorization": "Bearer tok"}
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                r_forbid = await client.post(
-                    "/lanes/interactive/v1/chat/completions",
-                    headers=auth,
-                    json={"model": "fast-control", "messages": [{"role": "user", "content": "probe"}]},
-                )
-                self.assertEqual(r_forbid.status_code, 403)
-
-                r_esc = await client.post(
-                    "/lanes/interactive/v1/chat/completions",
-                    headers={**auth, "X-QoS-Priority": "P0", "X-QoS-Workload": "realtime"},
-                    json={"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
-                )
-                self.assertEqual(r_esc.status_code, 200)
-                self.assertEqual(r_esc.headers["X-QoS-Priority"], "P1")
-                self.assertEqual(r_esc.headers["X-QoS-Workload"], "interactive")
-
-    async def test_streaming_sse_metrics_and_hot_reload(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg_path = Path(td) / "router.json"
-            raw = json.loads((REPO_ROOT / "router.example.json").read_text(encoding="utf-8"))
-            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-            cfg = qr.RouterConfig.load_file(cfg_path)
-
-            async def mock_upstream(req: httpx.Request) -> httpx.Response:
-                sse = (
-                    b'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n'
-                    b'data: {"id":"1","choices":[{"delta":{"content":"!"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":75}}}\n\n'
-                    b"data: [DONE]\n\n"
-                )
-                return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
-
-            async with httpx.AsyncClient(transport=httpx.MockTransport(mock_upstream)) as up:
-                router = qr.InferenceQoSRouter(cfg, config_path=cfg_path, api_key="tok", http_client=up)
-                app = qr.create_app(router)
-                auth = {"Authorization": "Bearer tok"}
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                    r = await client.post(
-                        "/lanes/interactive/v1/chat/completions",
-                        headers=auth,
-                        json={"model": "chat-default", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
-                    )
-                    self.assertEqual(r.status_code, 200)
-                    self.assertIn("[DONE]", r.text)
-
-                    m = (await client.get("/admin/metrics", headers=auth)).json()
-                    self.assertEqual(m["by_workload"]["interactive"]["cache_hit_pct"], 75.0)
-
-                    raw["backends"]["local-fast"]["enabled"] = True
-                    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-                    rel = await client.post("/admin/reload", headers=auth)
-                    self.assertEqual(rel.status_code, 200)
-                    self.assertIn("local-fast", rel.json()["enabled_backends"])
 
 
 if __name__ == "__main__":

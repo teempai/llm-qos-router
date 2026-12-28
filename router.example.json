@@ -36,7 +36,11 @@
     "interactive_hold_ms": 250,
     "max_yield_hold_ms": 15000,
     "p3_max_concurrent_fraction": 0.5,
-    "default_timeout_s": 300.0
+    "default_timeout_s": 300.0,
+    "max_request_bytes": 10485760,
+    "body_read_timeout_s": 15.0,
+    "max_deadline_ms": 300000,
+    "max_stream_duration_s": 600.0
   },
   "lanes": {
     "realtime": {
@@ -45,6 +49,7 @@
       "default_capability": "fast-control",
       "allowed_capabilities": ["fast-control"],
       "default_deadline_ms": 1500,
+      "max_deadline_ms": 5000,
       "supersede_enabled": true
     },
     "interactive": {
@@ -59,12 +64,14 @@
       "priority": 2,
       "sub_priority": 20,
       "default_capability": "worker-default",
+      "allowed_capabilities": ["worker-default"],
       "supersede_enabled": false
     },
     "batch": {
       "priority": 3,
       "sub_priority": 40,
       "default_capability": "batch-default",
+      "allowed_capabilities": ["batch-default"],
       "supersede_enabled": false
     },
     "embeddings": {
@@ -85,6 +92,7 @@
       "max_concurrency": 4,
       "p0_reserved_slots": 1,
       "background_max_concurrency": 2,
+      "max_queue_depth": 64,
       "circuit_failure_threshold": 3,
       "circuit_cooldown_s": 20.0,
       "slo_ttft_ms": 4000,
@@ -99,6 +107,7 @@
       "max_concurrency": 6,
       "p0_reserved_slots": 2,
       "background_max_concurrency": 2,
+      "max_queue_depth": 64,
       "circuit_failure_threshold": 2,
       "circuit_cooldown_s": 15.0,
       "slo_ttft_ms": 800,
@@ -113,6 +122,7 @@
       "max_concurrency": 12,
       "p0_reserved_slots": 2,
       "background_max_concurrency": 6,
+      "max_queue_depth": 128,
       "circuit_failure_threshold": 3,
       "circuit_cooldown_s": 30.0,
       "slo_ttft_ms": 8000,
@@ -135,7 +145,7 @@
       "expose_in_chat_models": false,
       "require_tags": ["zero_retention"],
       "default_priority": 0,
-      "default_params": {
+      "enforced_params": {
         "temperature": 0
       },
       "routes": [
